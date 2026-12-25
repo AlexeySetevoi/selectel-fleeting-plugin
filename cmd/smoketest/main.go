@@ -19,7 +19,9 @@
 //
 // Windows/WinRM (пароль уже задан в образе или через -user-data-file):
 //
-//	... -image-id=... -protocol=winrm -username=Administrator -password=...
+//	SMOKETEST_PASSWORD=... ... -image-id=... -protocol=winrm -username=Administrator
+//
+// В конце удаляет все серверы группы, поэтому с непустой группой не запускается.
 package main
 
 import (
@@ -31,6 +33,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/hashicorp/go-hclog"
@@ -40,6 +43,9 @@ import (
 
 	selectel "github.com/AlexeySetevoi/selectel-fleeting-plugin"
 )
+
+// пароль инстанса; в отличие от флага не виден в списке процессов
+const envInstancePassword = "SMOKETEST_PASSWORD"
 
 const accessCheckAttemptTimeout = 20 * time.Second
 
@@ -71,7 +77,7 @@ func run() int {
 	userDataFile := flag.String("user-data-file", "", "path to cloud-init / cloudbase-init user-data")
 	protocol := flag.String("protocol", "ssh", "connector protocol: ssh, winrm or winrm+https")
 	username := flag.String("username", "", "connector username (default root / Administrator)")
-	password := flag.String("password", "", "static connector password (required for winrm)")
+	password := flag.String("password", "", "static connector password (required for winrm), prefer the "+envInstancePassword+" environment variable")
 	useExternalAddr := flag.Bool("use-external-addr", true, "connect to the public address; set false when the subnet is reachable directly")
 	pollInterval := flag.Duration("poll-interval", 10*time.Second, "how often to call Update while waiting for the instance")
 	readyTimeout := flag.Duration("ready-timeout", 5*time.Minute, "how long to wait for state Running")
@@ -82,13 +88,17 @@ func run() int {
 	keep := flag.Bool("keep", false, "skip Decrease/Shutdown, leave the instance for manual inspection")
 	flag.Parse()
 
+	if *password == "" {
+		*password = os.Getenv(envInstancePassword)
+	}
+
 	if *networkID == "" {
 		fmt.Fprintln(os.Stderr, "usage: smoketest -network-id=<id> (-availability-zone=<zone> -flavor=<flavor> | -placements=...) (-image-id=<id> | -image-name=<name>) ...")
 		flag.PrintDefaults()
 		return 2
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	logger := hclog.New(&hclog.LoggerOptions{
@@ -137,6 +147,17 @@ func run() int {
 	}
 	logger.Info("initialized", "provider_id", info.ID, "max_size", info.MaxSize)
 
+	// уборка в конце удаляет всю группу: чужие серверы (живой раннер с тем же
+	// именем) под неё попасть не должны
+	existing, err := groupInstances(g)
+	if err != nil || len(existing) > 0 {
+		logger.Error("the group must be empty, choose another -name", "ids", existing, "error", err)
+		if err := g.Shutdown(context.Background()); err != nil {
+			logger.Error("shutdown failed", "error", err)
+		}
+		return 1
+	}
+
 	increaseStarted := time.Now()
 	succeeded, err := g.Increase(ctx, *count)
 	logger.Info("increase returned", "requested", *count, "succeeded", succeeded, "took", time.Since(increaseStarted).Round(time.Millisecond).String())
@@ -147,7 +168,10 @@ func run() int {
 	// дальше серверы существуют и должны быть убраны при любом исходе, в том
 	// числе те, что создались при частичном успехе
 	defer func() {
-		ids := groupInstances(logger, g)
+		ids, err := groupInstances(g)
+		if err != nil {
+			logger.Error("update failed", "error", err)
+		}
 		if *keep {
 			logger.Info("keeping instances and the keypair alive (-keep set); clean them up manually", "ids", ids)
 			return
@@ -218,14 +242,12 @@ func run() int {
 }
 
 // groupInstances — все инстансы группы, какие сейчас видит Update.
-func groupInstances(logger hclog.Logger, g *selectel.InstanceGroup) []string {
+func groupInstances(g *selectel.InstanceGroup) ([]string, error) {
 	var ids []string
-	if err := g.Update(context.Background(), func(instance string, _ provider.State) {
+	err := g.Update(context.Background(), func(instance string, _ provider.State) {
 		ids = append(ids, instance)
-	}); err != nil {
-		logger.Error("update failed", "error", err)
-	}
-	return ids
+	})
+	return ids, err
 }
 
 func parsePlacements(value string) []selectel.Placement {

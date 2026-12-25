@@ -5,18 +5,7 @@ package selectelapi
 
 import (
 	"context"
-	"errors"
 	"time"
-)
-
-var (
-	// ErrNotFound — сервера/образа/флейвора нет.
-	ErrNotFound = errors.New("not found")
-	// ErrResourceExhausted — не хватило квоты или ресурсов пула/зоны.
-	ErrResourceExhausted = errors.New("resource exhausted")
-	// ErrUnavailable — облако ответило 5xx: так выглядит авария зоны, в
-	// другой зоне запрос может пройти.
-	ErrUnavailable = errors.New("unavailable")
 )
 
 // Статусы сервера, как их отдаёт Nova (плюс EXPIRED — вытесненный
@@ -45,7 +34,7 @@ const (
 	StatusExpired      = "EXPIRED"
 )
 
-// AllStatuses — все статусы выше; тест сверяет с ними таблицу MapStatus.
+// AllStatuses — все статусы выше; тест сверяет с ними таблицу mapStatus.
 var AllStatuses = []string{
 	StatusActive, StatusBuild, StatusDeleted, StatusError, StatusHardReboot,
 	StatusMigrating, StatusPassword, StatusPaused, StatusReboot, StatusRebuild,
@@ -95,26 +84,18 @@ type CreateInstanceRequest struct {
 	Group string
 }
 
-// CreateOperation — принятый облаком запрос на создание сервера.
-type CreateOperation interface {
-	// InstanceID известен сразу: сервер уже виден в списке как BUILD.
-	InstanceID() string
-	// Wait ждёт ACTIVE. Нехватка ресурсов («No valid host») приходит именно
-	// здесь, сервер при этом остаётся в ERROR.
-	Wait(ctx context.Context) (*Instance, error)
-}
-
 type Cloud interface {
 	// ListInstances возвращает серверы проекта с именем, начинающимся с
 	// prefix (пагинация внутри).
 	ListInstances(ctx context.Context, prefix string) ([]Instance, error)
 	GetInstance(ctx context.Context, id string) (*Instance, error)
-	// CreateInstance создаёт порт (и floating IP), затем сервер; возвращается,
-	// как только Nova приняла запрос. Если сервер не принят, порт и адрес
-	// удаляются.
-	CreateInstance(ctx context.Context, req CreateInstanceRequest) (CreateOperation, error)
+	// CreateInstance создаёт порт (и floating IP), затем сервер; возвращает его
+	// id, как только Nova приняла запрос. Сервер уже виден в списке как BUILD;
+	// нехватка ресурсов («No valid host») приходит позже и видна как ERROR.
+	// Если сервер не принят, порт и адрес удаляются.
+	CreateInstance(ctx context.Context, req CreateInstanceRequest) (string, error)
 	// DeleteInstance удаляет сервер, его floating IP и порты группы; удаления
-	// сервера не ждёт.
+	// сервера не ждёт. Уже удалённый сервер — не ошибка.
 	DeleteInstance(ctx context.Context, id, group string) error
 	// CleanupOrphans удаляет порты и floating IP группы, которые ни к чему не
 	// привязаны и созданы раньше before. Возвращает число удалённых.

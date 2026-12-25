@@ -2,10 +2,12 @@ package selectel
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -25,6 +27,9 @@ const (
 	// имя сервера — <name>-<8 hex>, из него Nova делает hostname, а это
 	// 63 символа
 	maxNameLength = 63 - 1 - 8
+
+	// ограничение Nova на user_data в base64
+	maxUserDataLength = 65535
 )
 
 // переменные из RC-файла Selectel; важнее конфига
@@ -221,15 +226,17 @@ func (g *InstanceGroup) populate() error {
 		}
 		g.UserData = string(data)
 	}
+	// Nova в ответе на слишком длинное значение повторяет его целиком, и
+	// секреты из cloud-init попали бы в лог
+	if n := base64.StdEncoding.EncodedLen(len(g.UserData)); n > maxUserDataLength {
+		return fmt.Errorf("user_data is too large: %d bytes in base64, the limit is %d", n, maxUserDataLength)
+	}
 
 	if g.AuthURL == "" {
 		g.AuthURL = defaultAuthURL
 	}
 	if g.VolumeType == "" {
 		g.VolumeType = defaultVolumeType
-	}
-	if g.PlacementStrategy == "" {
-		g.PlacementStrategy = strategyOrdered
 	}
 
 	if len(g.Placements) == 0 {
@@ -239,6 +246,17 @@ func (g *InstanceGroup) populate() error {
 	}
 
 	return nil
+}
+
+// warnInsecure предупреждает о рабочем, но небезопасном конфиге: отказ сломал
+// бы существующие установки.
+func (g *InstanceGroup) warnInsecure() {
+	if u, err := url.Parse(g.AuthURL); err == nil && u.Scheme == "http" {
+		g.log.Warn("auth_url uses http: the password is sent in clear text, use https", "auth_url", u.Redacted())
+	}
+	if g.FloatingIP && len(g.SecurityGroupIDs) == 0 {
+		g.log.Warn("floating_ip is set without security_group_ids: the project's default security group may allow all inbound traffic to the instances")
+	}
 }
 
 // volumeType: у Selectel тип сетевого диска привязан к зоне (universal.ru-9a),
