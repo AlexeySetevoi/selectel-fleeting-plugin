@@ -228,7 +228,11 @@ func (g *InstanceGroup) populate() error {
 	}
 	// Nova в ответе на слишком длинное значение повторяет его целиком, и
 	// секреты из cloud-init попали бы в лог
-	if n := base64.StdEncoding.EncodedLen(len(g.UserData)); n > maxUserDataLength {
+	n := base64.StdEncoding.EncodedLen(len(g.UserData))
+	if _, err := base64.StdEncoding.DecodeString(g.UserData); err == nil {
+		n = len(g.UserData) // готовый base64 gophercloud отправляет как есть
+	}
+	if n > maxUserDataLength {
 		return fmt.Errorf("user_data is too large: %d bytes in base64, the limit is %d", n, maxUserDataLength)
 	}
 
