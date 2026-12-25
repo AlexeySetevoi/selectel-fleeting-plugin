@@ -212,6 +212,71 @@ func TestPopulateEmptyPasswordFile(t *testing.T) {
 	}
 }
 
+// Предел Nova — на base64: 49149 байт дают 65532 символа, 49150 — 65536.
+func TestPopulateUserDataLimit(t *testing.T) {
+	const limit = 49149
+
+	g := validGroup()
+	g.UserData = strings.Repeat("x", limit)
+	if err := g.populate(); err != nil {
+		t.Fatalf("populate() = %v for user_data at the limit", err)
+	}
+
+	tooLong := "secret-token" + strings.Repeat("x", limit)
+	file := filepath.Join(t.TempDir(), "user-data.yml")
+	if err := os.WriteFile(file, []byte(tooLong), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(g *InstanceGroup){
+		"inline": func(g *InstanceGroup) { g.UserData = tooLong },
+		"file":   func(g *InstanceGroup) { g.UserDataFile = file },
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := validGroup()
+			mutate(g)
+			err := g.populate()
+			if err == nil || !strings.Contains(err.Error(), "user_data is too large") {
+				t.Fatalf("populate() = %v, want a size error", err)
+			}
+			if strings.Contains(err.Error(), "secret-token") {
+				t.Fatal("the error leaks user_data")
+			}
+		})
+	}
+}
+
+func TestInitWarnsAboutInsecureConfig(t *testing.T) {
+	tests := []struct {
+		name     string
+		mutate   func(g *InstanceGroup)
+		wantHTTP bool
+		wantSG   bool
+	}{
+		{name: "defaults", mutate: func(*InstanceGroup) {}},
+		{name: "http", mutate: func(g *InstanceGroup) { g.AuthURL = "HTTP://cloud.test/identity/v3" }, wantHTTP: true},
+		{name: "floating ip without groups", mutate: func(g *InstanceGroup) { g.FloatingIP = true }, wantSG: true},
+		{name: "floating ip with groups", mutate: func(g *InstanceGroup) {
+			g.FloatingIP, g.SecurityGroupIDs = true, []string{"sg-1"}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := newFake()
+			fake.external = "ext-net"
+			g := validGroup()
+			tt.mutate(g)
+
+			logs := initGroupWithLogs(t, g, fake).String()
+			if got := strings.Contains(logs, "auth_url uses http"); got != tt.wantHTTP {
+				t.Errorf("http warning = %v, want %v: %s", got, tt.wantHTTP, logs)
+			}
+			if got := strings.Contains(logs, "without security_group_ids"); got != tt.wantSG {
+				t.Errorf("security group warning = %v, want %v: %s", got, tt.wantSG, logs)
+			}
+		})
+	}
+}
+
 func TestVolumeType(t *testing.T) {
 	for _, tt := range []struct{ kind, zone, want string }{
 		{"universal", "ru-9a", "universal.ru-9a"},

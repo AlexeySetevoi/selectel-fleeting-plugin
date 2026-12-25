@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,8 +32,12 @@ const (
 	computeMicroversion = "2.72"
 
 	listPageSize = 1000
-	// как часто опрашиваем создаваемый сервер
-	pollInterval = 2 * time.Second
+
+	// Предел на один HTTP-запрос: цикл раннера однопоточный, и зависшее
+	// соединение остановило бы его совсем.
+	requestTimeout = 60 * time.Second
+	// сколько даём на уборку порта и адреса после неудачного создания
+	cleanupTimeout = 30 * time.Second
 
 	// префикс приватных флейворов, которые создаёт плагин
 	customFlavorPrefix = "fleeting-"
@@ -56,8 +61,7 @@ type openStack struct {
 	network *gophercloud.ServiceClient
 	image   *gophercloud.ServiceClient
 
-	pageSize     int
-	pollInterval time.Duration
+	pageSize int
 }
 
 func NewOpenStack(ctx context.Context, auth Auth) (Cloud, error) {
@@ -65,7 +69,14 @@ func NewOpenStack(ctx context.Context, auth Auth) (Cloud, error) {
 }
 
 func newOpenStack(ctx context.Context, auth Auth) (*openStack, error) {
-	provider, err := openstack.AuthenticatedClient(ctx, gophercloud.AuthOptions{
+	// не AuthenticatedClient: таймаут должен действовать уже на логин
+	provider, err := openstack.NewClient(auth.AuthURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid auth_url: %w", err)
+	}
+	provider.HTTPClient.Timeout = requestTimeout
+
+	err = openstack.Authenticate(ctx, provider, gophercloud.AuthOptions{
 		IdentityEndpoint: auth.AuthURL,
 		Username:         auth.Username,
 		Password:         auth.Password,
@@ -99,11 +110,10 @@ func newOpenStack(ctx context.Context, auth Auth) (*openStack, error) {
 	}
 
 	return &openStack{
-		compute:      compute,
-		network:      network,
-		image:        image,
-		pageSize:     listPageSize,
-		pollInterval: pollInterval,
+		compute:  compute,
+		network:  network,
+		image:    image,
+		pageSize: listPageSize,
 	}, nil
 }
 
@@ -123,7 +133,7 @@ func (c *openStack) ListInstances(ctx context.Context, prefix string) ([]Instanc
 		return true, nil
 	})
 	if err != nil {
-		return nil, mapError(err)
+		return nil, err
 	}
 
 	return result, nil
@@ -132,29 +142,38 @@ func (c *openStack) ListInstances(ctx context.Context, prefix string) ([]Instanc
 func (c *openStack) GetInstance(ctx context.Context, id string) (*Instance, error) {
 	server, err := servers.Get(ctx, c.compute, id).Extract()
 	if err != nil {
-		return nil, mapError(err)
+		return nil, err
 	}
 
 	result := fromServer(server)
 	return &result, nil
 }
 
-func (c *openStack) CreateInstance(ctx context.Context, req CreateInstanceRequest) (CreateOperation, error) {
+func (c *openStack) CreateInstance(ctx context.Context, req CreateInstanceRequest) (string, error) {
 	port, fip, err := c.createPort(ctx, req)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 
 	server, err := c.createServer(ctx, req, port.ID)
 	if err != nil {
 		// сервер не принят — порт и адрес никому не нужны
-		if cleanupErr := c.deletePortAndAddress(ctx, port.ID, fip); cleanupErr != nil {
-			return nil, errors.Join(err, fmt.Errorf("could not clean up port %s: %w", port.ID, cleanupErr))
-		}
-		return nil, err
+		return "", errors.Join(err, c.cleanupPort(ctx, port.ID, fip))
 	}
 
-	return &createOperation{c: c, id: server.ID}, nil
+	return server.ID, nil
+}
+
+// cleanupPort убирает порт и адрес после неудачного создания. Отмена запроса
+// уборку не прерывает: она часто и есть причина неудачи.
+func (c *openStack) cleanupPort(ctx context.Context, portID string, fip *floatingips.FloatingIP) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+
+	if err := c.deletePortAndAddress(ctx, portID, fip); err != nil {
+		return fmt.Errorf("could not clean up port %s: %w", portID, err)
+	}
+	return nil
 }
 
 // createPort заводит порт заранее, а не отдаёт это Nova: так floating IP
@@ -175,7 +194,7 @@ func (c *openStack) createPort(ctx context.Context, req CreateInstanceRequest) (
 
 	port, err := ports.Create(ctx, c.network, opts).Extract()
 	if err != nil {
-		return nil, nil, fmt.Errorf("could not create port: %w", mapError(err))
+		return nil, nil, fmt.Errorf("could not create port: %w", err)
 	}
 
 	if req.FloatingNetworkID == "" {
@@ -188,11 +207,8 @@ func (c *openStack) createPort(ctx context.Context, req CreateInstanceRequest) (
 		Description:       groupMarker(req.Group),
 	}).Extract()
 	if err != nil {
-		err = fmt.Errorf("could not create floating ip: %w", mapError(err))
-		if cleanupErr := c.deletePortAndAddress(ctx, port.ID, nil); cleanupErr != nil {
-			return nil, nil, errors.Join(err, fmt.Errorf("could not clean up port %s: %w", port.ID, cleanupErr))
-		}
-		return nil, nil, err
+		err = fmt.Errorf("could not create floating ip: %w", err)
+		return nil, nil, errors.Join(err, c.cleanupPort(ctx, port.ID, nil))
 	}
 
 	return port, fip, nil
@@ -228,72 +244,40 @@ func (c *openStack) createServer(ctx context.Context, req CreateInstanceRequest,
 
 	server, err := servers.Create(ctx, c.compute, builder, nil).Extract()
 	if err != nil {
-		return nil, fmt.Errorf("could not create server: %w", mapError(err))
+		return nil, fmt.Errorf("could not create server: %w", err)
 	}
 	return server, nil
 }
 
-type createOperation struct {
-	c  *openStack
-	id string
-}
-
-func (o *createOperation) InstanceID() string {
-	return o.id
-}
-
-func (o *createOperation) Wait(ctx context.Context) (*Instance, error) {
-	ticker := time.NewTicker(o.c.pollInterval)
-	defer ticker.Stop()
-
-	for {
-		instance, err := o.c.GetInstance(ctx, o.id)
-		if err != nil {
-			return nil, err
-		}
-
-		switch instance.Status {
-		case StatusActive:
-			return instance, nil
-		case StatusError:
-			return nil, faultError(instance.Fault)
-		case StatusBuild:
-		default:
-			return nil, fmt.Errorf("server left BUILD with status %s", instance.Status)
-		}
-
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-ticker.C:
-		}
-	}
-}
-
-// faultError: «No valid host» — планировщику не нашлось места в зоне под
-// этот флейвор, то есть не хватило ресурсов.
-func faultError(fault string) error {
-	err := fmt.Errorf("server went to ERROR: %s", fault)
-	if strings.Contains(fault, "No valid host") {
-		return fmt.Errorf("%w: %w", ErrResourceExhausted, err)
-	}
-	return err
-}
-
 func (c *openStack) DeleteInstance(ctx context.Context, id, group string) error {
-	// порты ищем до удаления: потом Nova отвяжет их от сервера
-	owned, err := c.listGroupPorts(ctx, group, id)
-	if err != nil {
-		return err
-	}
-
 	var errs []error
 
-	if err := servers.Delete(ctx, c.compute, id).ExtractErr(); err != nil {
-		errs = append(errs, mapError(err))
+	var name string
+	server, err := servers.Get(ctx, c.compute, id).Extract()
+	switch {
+	case err == nil:
+		name = server.Name
+	case !gophercloud.ResponseCodeIs(err, http.StatusNotFound):
+		errs = append(errs, fmt.Errorf("could not get server: %w", err))
 	}
 
-	for _, port := range owned {
+	// порты ищем до удаления: потом Nova отвяжет их от сервера. Сбой Neutron
+	// удалению сервера не мешает, порты подберёт CleanupOrphans
+	groupPorts, err := c.listGroupPorts(ctx, group)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	if err := servers.Delete(ctx, c.compute, id).ExtractErr(); err != nil && !gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
+		errs = append(errs, fmt.Errorf("could not delete server: %w", err))
+	}
+
+	for _, port := range groupPorts {
+		// device_id Nova ставит, только когда сервер достался хосту: у
+		// упавшего с «No valid host» порт находится лишь по имени
+		if port.DeviceID != id && (name == "" || port.Name != name) {
+			continue
+		}
 		if err := c.deletePortAndAddress(ctx, port.ID, nil); err != nil {
 			errs = append(errs, fmt.Errorf("could not delete port %s: %w", port.ID, err))
 		}
@@ -308,7 +292,7 @@ func (c *openStack) CleanupOrphans(ctx context.Context, group string, before tim
 		deleted int
 	)
 
-	groupPorts, err := c.listGroupPorts(ctx, group, "")
+	groupPorts, err := c.listGroupPorts(ctx, group)
 	if err != nil {
 		return 0, err
 	}
@@ -350,7 +334,7 @@ func (c *openStack) deletePortAndAddress(ctx context.Context, portID string, fip
 	} else {
 		pages, err := floatingips.List(c.network, floatingips.ListOpts{PortID: portID}).AllPages(ctx)
 		if err != nil {
-			return mapError(err)
+			return err
 		}
 		if fips, err = floatingips.ExtractFloatingIPs(pages); err != nil {
 			return err
@@ -359,36 +343,47 @@ func (c *openStack) deletePortAndAddress(ctx context.Context, portID string, fip
 
 	for _, f := range fips {
 		if err := floatingips.Delete(ctx, c.network, f.ID).ExtractErr(); err != nil && !gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
-			return fmt.Errorf("could not delete floating ip %s: %w", f.ID, mapError(err))
+			return fmt.Errorf("could not delete floating ip %s: %w", f.ID, err)
 		}
 	}
 
 	if err := ports.Delete(ctx, c.network, portID).ExtractErr(); err != nil && !gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
-		return mapError(err)
+		return err
 	}
 	return nil
 }
 
-func (c *openStack) listGroupPorts(ctx context.Context, group, deviceID string) ([]ports.Port, error) {
-	pages, err := ports.List(c.network, ports.ListOpts{Description: groupMarker(group), DeviceID: deviceID}).AllPages(ctx)
+// listGroupPorts сверяет description и сама: по этому списку удаляют, а
+// Neutron, не знающий фильтра, вернул бы порты всего проекта.
+func (c *openStack) listGroupPorts(ctx context.Context, group string) ([]ports.Port, error) {
+	pages, err := ports.List(c.network, ports.ListOpts{Description: groupMarker(group)}).AllPages(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("could not list ports: %w", mapError(err))
+		return nil, fmt.Errorf("could not list ports: %w", err)
 	}
-	return ports.ExtractPorts(pages)
+	list, err := ports.ExtractPorts(pages)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(list, func(p ports.Port) bool { return p.Description != groupMarker(group) }), nil
 }
 
+// listGroupAddresses сверяет description по той же причине.
 func (c *openStack) listGroupAddresses(ctx context.Context, group string) ([]floatingips.FloatingIP, error) {
 	pages, err := floatingips.List(c.network, floatingips.ListOpts{Description: groupMarker(group)}).AllPages(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("could not list floating ips: %w", mapError(err))
+		return nil, fmt.Errorf("could not list floating ips: %w", err)
 	}
-	return floatingips.ExtractFloatingIPs(pages)
+	list, err := floatingips.ExtractFloatingIPs(pages)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(list, func(f floatingips.FloatingIP) bool { return f.Description != groupMarker(group) }), nil
 }
 
 func (c *openStack) LatestImageByName(ctx context.Context, name, zone string) (string, error) {
 	pages, err := images.List(c.image, images.ListOpts{Name: name, Status: images.ImageStatusActive}).AllPages(ctx)
 	if err != nil {
-		return "", mapError(err)
+		return "", err
 	}
 	list, err := images.ExtractImages(pages)
 	if err != nil {
@@ -405,7 +400,7 @@ func (c *openStack) LatestImageByName(ctx context.Context, name, zone string) (s
 		}
 	}
 	if latest == nil {
-		return "", fmt.Errorf("%w: no active image named %q in zone %s", ErrNotFound, name, zone)
+		return "", fmt.Errorf("no active image named %q in zone %s", name, zone)
 	}
 	return latest.ID, nil
 }
@@ -428,7 +423,7 @@ func inStore(image images.Image, zone string) bool {
 func (c *openStack) listFlavors(ctx context.Context) ([]flavors.Flavor, error) {
 	pages, err := flavors.ListDetail(c.compute, flavors.ListOpts{AccessType: flavors.PublicAccess}).AllPages(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("could not list flavors: %w", mapError(err))
+		return nil, fmt.Errorf("could not list flavors: %w", err)
 	}
 	return flavors.ExtractFlavors(pages)
 }
@@ -444,7 +439,7 @@ func (c *openStack) FlavorID(ctx context.Context, nameOrID string) (string, erro
 			return f.ID, nil
 		}
 	}
-	return "", fmt.Errorf("%w: flavor %q", ErrNotFound, nameOrID)
+	return "", fmt.Errorf("flavor %q not found", nameOrID)
 }
 
 // CustomFlavor переиспользует только свои флейворы: публичный с теми же
@@ -473,7 +468,7 @@ func (c *openStack) CustomFlavor(ctx context.Context, vcpus, ramMB int) (string,
 		IsPublic: &public,
 	}).Extract()
 	if err != nil {
-		return "", fmt.Errorf("could not create flavor: %w", mapError(err))
+		return "", fmt.Errorf("could not create flavor: %w", err)
 	}
 	return flavor.ID, nil
 }
@@ -485,7 +480,7 @@ func (c *openStack) ExternalNetworkID(ctx context.Context) (string, error) {
 		External:        &yes,
 	}).AllPages(ctx)
 	if err != nil {
-		return "", fmt.Errorf("could not list external networks: %w", mapError(err))
+		return "", fmt.Errorf("could not list external networks: %w", err)
 	}
 	list, err := networks.ExtractNetworks(pages)
 	if err != nil {
@@ -494,7 +489,7 @@ func (c *openStack) ExternalNetworkID(ctx context.Context) (string, error) {
 
 	switch len(list) {
 	case 0:
-		return "", fmt.Errorf("%w: no external network in the project", ErrNotFound)
+		return "", errors.New("no external network in the project")
 	case 1:
 		return list[0].ID, nil
 	default:
@@ -509,7 +504,7 @@ func (c *openStack) ExternalNetworkID(ctx context.Context) (string, error) {
 func (c *openStack) CreateKeypair(ctx context.Context, name, publicKey string) error {
 	_, err := keypairs.Create(ctx, c.compute, keypairs.CreateOpts{Name: name, PublicKey: publicKey}).Extract()
 	if err != nil {
-		return fmt.Errorf("could not import keypair %s: %w", name, mapError(err))
+		return fmt.Errorf("could not import keypair %s: %w", name, err)
 	}
 	return nil
 }
@@ -517,32 +512,9 @@ func (c *openStack) CreateKeypair(ctx context.Context, name, publicKey string) e
 func (c *openStack) DeleteKeypair(ctx context.Context, name string) error {
 	err := keypairs.Delete(ctx, c.compute, name, nil).ExtractErr()
 	if err != nil && !gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
-		return fmt.Errorf("could not delete keypair %s: %w", name, mapError(err))
+		return fmt.Errorf("could not delete keypair %s: %w", name, err)
 	}
 	return nil
-}
-
-// quotaRegexp: Nova отвечает на превышение квоты 403 «Quota exceeded»,
-// Neutron — 409 «OverQuota», Cinder в составе Nova — «VolumeLimitExceeded».
-var quotaRegexp = regexp.MustCompile(`(?i)quota exceeded|overquota|limitexceeded`)
-
-// mapError добавляет к ошибке HTTP наш sentinel, исходная остаётся в цепочке.
-func mapError(err error) error {
-	var codeErr gophercloud.ErrUnexpectedResponseCode
-	if !errors.As(err, &codeErr) {
-		return err
-	}
-
-	switch {
-	case codeErr.Actual == http.StatusNotFound:
-		return fmt.Errorf("%w: %w", ErrNotFound, err)
-	case quotaRegexp.Match(codeErr.Body):
-		return fmt.Errorf("%w: %w", ErrResourceExhausted, err)
-	case codeErr.Actual >= http.StatusInternalServerError:
-		return fmt.Errorf("%w: %w", ErrUnavailable, err)
-	default:
-		return err
-	}
 }
 
 func groupMarker(group string) string {

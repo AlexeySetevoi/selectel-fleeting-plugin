@@ -23,8 +23,8 @@ import (
 )
 
 const (
-	// сколько запросов на создание шлём одновременно
-	createConcurrency = 5
+	// сколько серверов создаём или удаляем одновременно
+	cloudConcurrency = 5
 
 	// на сколько размещение уходит в конец очереди после отказа
 	placementCooldown = 10 * time.Minute
@@ -77,9 +77,9 @@ type InstanceGroup struct {
 	AvailabilityZone string `json:"availability_zone"`
 	Flavor           string `json:"flavor"`
 
-	// Placements — упорядоченный список вариантов размещения: если в зоне
-	// или под флейвор не хватило ресурсов, пробуем следующий. Взаимоисключающе
-	// с AvailabilityZone/Flavor.
+	// Placements — упорядоченный список вариантов размещения: при любой
+	// ошибке создания пробуем следующий. Взаимоисключающе с
+	// AvailabilityZone/Flavor.
 	Placements []Placement `json:"placements"`
 
 	// PlacementStrategy — с какого размещения начинать: ordered (по
@@ -132,18 +132,17 @@ type InstanceGroup struct {
 	publicKey string
 	keyName   string
 
-	// За принятыми запросами на создание следят фоновые горутины: Increase
-	// их не ждёт, иначе встаёт весь цикл раннера (он однопоточный).
-	watchCtx    context.Context
-	watchCancel context.CancelFunc
-	watchers    sync.WaitGroup
-
 	now             func() time.Time
 	mu              sync.Mutex
 	exhaustedUntil  map[Placement]time.Time
 	nextOrphanCheck time.Time
 	// следующее стартовое размещение для round_robin
 	nextPlacement int
+
+	// pending — принятые запросы, исход которых ещё не известен, ключ — id
+	// сервера. Increase ACTIVE не ждёт, иначе встаёт весь цикл раннера (он
+	// однопоточный); исход разбирает Update (см. settlePending).
+	pending map[string]Placement
 
 	// brokenDeletes — когда Update последний раз удалял сломанный сервер,
 	// warned — последний залогированный незнакомый статус; ключ — id сервера
@@ -173,6 +172,7 @@ func (g *InstanceGroup) Init(ctx context.Context, log hclog.Logger, settings pro
 	if err := g.populate(); err != nil {
 		return provider.ProviderInfo{}, err
 	}
+	g.warnInsecure()
 
 	client, err := newCloud(ctx, selectelapi.Auth{
 		AuthURL:   g.AuthURL,
@@ -210,7 +210,7 @@ func (g *InstanceGroup) Init(ctx context.Context, log hclog.Logger, settings pro
 		g.keyName = name
 	}
 
-	g.watchCtx, g.watchCancel = context.WithCancel(context.Background())
+	g.pending = map[string]Placement{}
 	g.exhaustedUntil = map[Placement]time.Time{}
 	if g.now == nil {
 		g.now = time.Now
@@ -266,18 +266,25 @@ func (g *InstanceGroup) Update(ctx context.Context, update func(instance string,
 		return fmt.Errorf("could not list instances: %w", err)
 	}
 
+	instances = slices.DeleteFunc(instances, func(instance selectelapi.Instance) bool {
+		return instance.Metadata[metadataGroup] != g.Name
+	})
+
+	// до удаления сломанных: оно небыстрое, и отказы одной пачки разошлись бы
+	// по времени дальше паузы, то есть посчитались бы несколько раз (см. fail)
+	for _, instance := range instances {
+		g.settlePending(instance)
+	}
+
 	seen := make(map[string]struct{}, len(instances))
 	for _, instance := range instances {
-		if instance.Metadata[metadataGroup] != g.Name {
-			continue
-		}
 		seen[instance.ID] = struct{}{}
 
-		if Broken(instance.Status) {
+		if broken(instance.Status) {
 			g.deleteBroken(ctx, instance)
 		}
 
-		state, ok := MapStatus(instance.Status)
+		state, ok := mapStatus(instance.Status)
 		if !ok {
 			// держим в учёте, пока статус не прояснится
 			g.warnUnrecognized(instance.ID, instance.Status)
@@ -288,8 +295,39 @@ func (g *InstanceGroup) Update(ctx context.Context, update func(instance string,
 		update(instance.ID, state)
 	}
 	g.forgetUnseen(seen)
+	g.cleanupOrphans(ctx)
 
-	return g.cleanupOrphans(ctx)
+	return nil
+}
+
+// settlePending разбирает исход принятого запроса на создание: сервер либо
+// поднялся, либо сломался («No valid host» приходит именно так). Сломанный
+// удалит deleteBroken, раннер запросит замену — к тому моменту размещение уже
+// в конце очереди, а Increase на паузе (см. fail).
+func (g *InstanceGroup) settlePending(instance selectelapi.Instance) {
+	active := instance.Status == selectelapi.StatusActive
+	if !active && !broken(instance.Status) {
+		return
+	}
+
+	g.mu.Lock()
+	p, ok := g.pending[instance.ID]
+	delete(g.pending, instance.ID)
+	g.mu.Unlock()
+	if !ok {
+		return
+	}
+
+	if active {
+		g.log.Info("instance created", "id", instance.ID, "instance_name", instance.Name)
+		g.succeed()
+		return
+	}
+
+	err := fmt.Errorf("zone %s flavor %s: server went to %s: %s", p.AvailabilityZone, p.Flavor, instance.Status, instance.Fault)
+	g.log.Error("instance creation failed after the request was accepted", "id", instance.ID, "error", err)
+	g.deferPlacement(p)
+	g.fail(err)
 }
 
 // deleteBroken удаляет сервер, который сам не вернётся, не чаще раза в
@@ -309,9 +347,9 @@ func (g *InstanceGroup) deleteBroken(ctx context.Context, instance selectelapi.I
 	g.brokenDeletes[instance.ID] = now
 	g.mu.Unlock()
 
-	g.log.Warn("instance is broken, deleting", "id", instance.ID, "instance_name", instance.Name, "status", instance.Status)
+	g.log.Warn("instance is broken, deleting", "id", instance.ID, "instance_name", instance.Name, "status", instance.Status, "fault", instance.Fault)
 
-	if err := g.client.DeleteInstance(ctx, instance.ID, g.Name); err != nil && !errors.Is(err, selectelapi.ErrNotFound) {
+	if err := g.client.DeleteInstance(ctx, instance.ID, g.Name); err != nil {
 		g.log.Error("could not delete broken instance", "id", instance.ID, "error", err)
 	}
 }
@@ -336,6 +374,11 @@ func (g *InstanceGroup) forgetUnseen(seen map[string]struct{}) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	for id := range g.pending {
+		if _, ok := seen[id]; !ok {
+			delete(g.pending, id)
+		}
+	}
 	for id := range g.brokenDeletes {
 		if _, ok := seen[id]; !ok {
 			delete(g.brokenDeletes, id)
@@ -350,11 +393,12 @@ func (g *InstanceGroup) forgetUnseen(seen map[string]struct{}) {
 
 // cleanupOrphans убирает порты и адреса группы, оставшиеся без сервера:
 // плагин упал между созданием порта и сервера или сервер удалили руками.
-// Не чаще раза в orphanCheckInterval.
-func (g *InstanceGroup) cleanupOrphans(ctx context.Context) error {
+// Не чаще раза в orphanCheckInterval. Ошибка только в лог: на ошибку Update
+// раннер отвечает отказом создавать серверы.
+func (g *InstanceGroup) cleanupOrphans(ctx context.Context) {
 	now := g.now()
 	if now.Before(g.nextOrphanCheck) {
-		return nil
+		return
 	}
 	g.nextOrphanCheck = now.Add(orphanCheckInterval)
 
@@ -363,16 +407,19 @@ func (g *InstanceGroup) cleanupOrphans(ctx context.Context) error {
 		g.log.Info("deleted orphaned ports and floating ips", "count", deleted)
 	}
 	if err != nil {
-		return fmt.Errorf("could not clean up orphaned ports and floating ips: %w", err)
+		g.log.Error("could not clean up orphaned ports and floating ips", "error", err)
 	}
-	return nil
 }
 
 // Increase возвращается, как только Nova приняла запросы: сервер с этого
 // момента виден в Update как creating. Ошибки квоты, прав и конфигурации
 // приходят сразу и попадают в ответ; то, что выясняется позже (нехватка
-// ресурсов в зоне), ловит watch. Если отказали все запросы, следующие ждут
-// паузы (см. admit).
+// ресурсов в зоне), ловит Update (см. settlePending). Если отказали все
+// запросы, следующие ждут паузы (см. admit).
+//
+// Ошибку возвращаем, только если не создан ни один сервер: gRPC-слой fleeting
+// при ошибке теряет число созданных, раннер счёл бы его нулём и заказал
+// серверы повторно.
 func (g *InstanceGroup) Increase(ctx context.Context, delta int) (int, error) {
 	delta, err := g.admit(delta)
 	if delta == 0 {
@@ -386,11 +433,11 @@ func (g *InstanceGroup) Increase(ctx context.Context, delta int) (int, error) {
 	)
 
 	var eg errgroup.Group
-	eg.SetLimit(createConcurrency)
+	eg.SetLimit(cloudConcurrency)
 
 	for range delta {
 		eg.Go(func() error {
-			op, placement, err := g.createInstance(ctx)
+			id, placement, err := g.createInstance(ctx)
 
 			mu.Lock()
 			defer mu.Unlock()
@@ -400,8 +447,8 @@ func (g *InstanceGroup) Increase(ctx context.Context, delta int) (int, error) {
 				return nil
 			}
 
-			g.log.Info("instance requested", "id", op.InstanceID(), "availability_zone", placement.AvailabilityZone, "flavor", placement.Flavor)
-			g.watch(op, placement)
+			g.log.Info("instance requested", "id", id, "availability_zone", placement.AvailabilityZone, "flavor", placement.Flavor)
+			g.addPending(id, placement)
 			succeeded++
 			return nil
 		})
@@ -409,12 +456,23 @@ func (g *InstanceGroup) Increase(ctx context.Context, delta int) (int, error) {
 	_ = eg.Wait()
 
 	err = errors.Join(errs...)
-	// отменённый запрос раннера — не отказ облака
-	if succeeded == 0 && ctx.Err() == nil {
-		g.fail(err)
+	if succeeded == 0 {
+		// отменённый запрос раннера — не отказ облака
+		if ctx.Err() == nil {
+			g.fail(err)
+		}
+		return 0, err
 	}
+	if err != nil {
+		g.log.Error("some instances were not created", "requested", delta, "succeeded", succeeded, "error", err)
+	}
+	return succeeded, nil
+}
 
-	return succeeded, err
+func (g *InstanceGroup) addPending(id string, p Placement) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.pending[id] = p
 }
 
 // admit решает, сколько серверов можно запросить сейчас: во время паузы —
@@ -482,7 +540,7 @@ func (g *InstanceGroup) succeed() {
 // следующему при любой ошибке, включая отсутствие образа в зоне: авария зоны
 // приходит под разными кодами, по коду её от ошибки конфигурации не отличить.
 // Ошибка конфигурации повторится во всех вариантах и вернётся вместе с ними.
-func (g *InstanceGroup) createInstance(ctx context.Context) (selectelapi.CreateOperation, Placement, error) {
+func (g *InstanceGroup) createInstance(ctx context.Context) (string, Placement, error) {
 	var errs []error
 
 	candidates := g.orderedPlacements()
@@ -504,7 +562,7 @@ func (g *InstanceGroup) createInstance(ctx context.Context) (selectelapi.CreateO
 			}
 		}
 
-		op, err := g.client.CreateInstance(ctx, selectelapi.CreateInstanceRequest{
+		id, err := g.client.CreateInstance(ctx, selectelapi.CreateInstanceRequest{
 			// имя новое на каждую попытку, чтобы порт и сервер не путались
 			Name:              g.Name + "-" + randomSuffix(),
 			Metadata:          g.instanceMetadata(),
@@ -523,7 +581,7 @@ func (g *InstanceGroup) createInstance(ctx context.Context) (selectelapi.CreateO
 			Group:             g.Name,
 		})
 		if err == nil {
-			return op, p, nil
+			return id, p, nil
 		}
 
 		errs = append(errs, fmt.Errorf("zone %s flavor %s: %w", p.AvailabilityZone, p.Flavor, err))
@@ -539,7 +597,7 @@ func (g *InstanceGroup) createInstance(ctx context.Context) (selectelapi.CreateO
 		}
 	}
 
-	return nil, Placement{}, fmt.Errorf("could not create instance: %w", errors.Join(errs...))
+	return "", Placement{}, fmt.Errorf("could not create instance: %w", errors.Join(errs...))
 }
 
 // deferPlacement отправляет отказавшее размещение в конец очереди на
@@ -586,32 +644,6 @@ func (g *InstanceGroup) orderedPlacements() []Placement {
 	return append(ordered, exhausted...)
 }
 
-// watch дожидается ACTIVE в фоне. Сервер, упавший в ERROR, удаляет Update
-// (см. deleteBroken), и раннер запрашивает замену — к тому моменту размещение
-// уже в конце очереди, а Increase на паузе (см. fail).
-func (g *InstanceGroup) watch(op selectelapi.CreateOperation, p Placement) {
-	g.watchers.Add(1)
-
-	go func() {
-		defer g.watchers.Done()
-
-		instance, err := op.Wait(g.watchCtx)
-		if err == nil {
-			g.log.Info("instance created", "id", instance.ID, "instance_name", instance.Name)
-			g.succeed()
-			return
-		}
-		if g.watchCtx.Err() != nil {
-			return // плагин останавливается, сервер здесь ни при чём
-		}
-
-		g.log.Error("instance creation failed after the request was accepted", "id", op.InstanceID(), "availability_zone", p.AvailabilityZone, "flavor", p.Flavor, "error", err)
-
-		g.deferPlacement(p)
-		g.fail(fmt.Errorf("zone %s flavor %s: %w", p.AvailabilityZone, p.Flavor, err))
-	}()
-}
-
 func (g *InstanceGroup) instanceMetadata() map[string]string {
 	metadata := maps.Clone(g.Metadata)
 	if metadata == nil {
@@ -630,30 +662,43 @@ func (g *InstanceGroup) instanceTags() []string {
 	return tags
 }
 
+// Decrease при частичном успехе ошибку тоже только логирует, см. Increase:
+// неудалённые серверы раннер попросит удалить снова.
 func (g *InstanceGroup) Decrease(ctx context.Context, instances []string) ([]string, error) {
 	if len(instances) == 0 {
 		return nil, nil
 	}
 
-	var errs []error
+	errs := make([]error, len(instances))
+
+	var eg errgroup.Group
+	eg.SetLimit(cloudConcurrency)
+
+	for i, id := range instances {
+		eg.Go(func() error {
+			errs[i] = g.client.DeleteInstance(ctx, id, g.Name)
+			return nil
+		})
+	}
+	_ = eg.Wait()
+
 	deleted := make([]string, 0, len(instances))
-
-	for _, id := range instances {
-		if err := g.client.DeleteInstance(ctx, id, g.Name); err != nil {
-			if errors.Is(err, selectelapi.ErrNotFound) {
-				g.log.Warn("tried to delete an instance that does not exist", "id", id)
-				deleted = append(deleted, id)
-				continue
-			}
-
-			errs = append(errs, fmt.Errorf("could not delete instance %s: %w", id, err))
+	for i, id := range instances {
+		if errs[i] != nil {
+			errs[i] = fmt.Errorf("could not delete instance %s: %w", id, errs[i])
 			continue
 		}
-
 		deleted = append(deleted, id)
 	}
 
-	return deleted, errors.Join(errs...)
+	err := errors.Join(errs...)
+	if len(deleted) == 0 {
+		return nil, err
+	}
+	if err != nil {
+		g.log.Error("some instances were not deleted", "requested", len(instances), "deleted", len(deleted), "error", err)
+	}
+	return deleted, nil
 }
 
 func (g *InstanceGroup) ConnectInfo(ctx context.Context, id string) (provider.ConnectInfo, error) {
@@ -684,11 +729,6 @@ func (g *InstanceGroup) Resume(_ context.Context, _ []string) ([]string, error) 
 }
 
 func (g *InstanceGroup) Shutdown(ctx context.Context) error {
-	if g.watchCancel != nil {
-		g.watchCancel()
-		g.watchers.Wait()
-	}
-
 	if g.client == nil || g.keyName == "" {
 		return nil
 	}

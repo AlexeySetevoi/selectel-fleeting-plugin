@@ -1,6 +1,7 @@
 package selectel
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/go-hclog"
@@ -19,19 +21,20 @@ import (
 )
 
 // fakeCloud — selectelapi.Cloud в памяти. create решает судьбу запроса сразу
-// (квота, права), opErr — судьбу уже принятого сервера (нехватка ресурсов
-// зоны); пока hold не закрыт, ожидание ACTIVE не завершается. Все запросы на
+// (квота, права). Принятый сервер остаётся в BUILD до finish, fault решает, чем
+// он тогда станет: ACTIVE ("") или ERROR с этим сообщением. Все запросы на
 // создание и удаление записываются.
 type fakeCloud struct {
 	mu sync.Mutex
 
 	instances []selectelapi.Instance
 	create    func(req selectelapi.CreateInstanceRequest) error
-	opErr     func(req selectelapi.CreateInstanceRequest) error
-	hold      chan struct{}
+	fault     func(req selectelapi.CreateInstanceRequest) string
 	deleteErr map[string]error
-	listErr   error
-	images    map[string]string
+	// сколько длится одно удаление
+	deleteTakes time.Duration
+	listErr     error
+	images      map[string]string
 	// зоны, где образа по имени нет
 	imageMissingIn map[string]bool
 	flavors        map[string]string
@@ -40,6 +43,7 @@ type fakeCloud struct {
 	orphans    int
 	orphansErr error
 
+	faults        map[string]string
 	created       []selectelapi.CreateInstanceRequest
 	deleted       []string
 	orphanChecks  []time.Time
@@ -47,35 +51,43 @@ type fakeCloud struct {
 	keypairs      map[string]string
 }
 
-type fakeOperation struct {
-	instance selectelapi.Instance
-	err      error
-	hold     chan struct{}
-}
+// finish доводит серверы до ACTIVE или ERROR и показывает исход плагину через
+// Update, как это сделал бы раннер.
+func (f *fakeCloud) finish(t *testing.T, g *InstanceGroup) {
+	t.Helper()
 
-func (o *fakeOperation) InstanceID() string { return o.instance.ID }
-
-func (o *fakeOperation) Wait(ctx context.Context) (*selectelapi.Instance, error) {
-	if o.hold != nil {
-		select {
-		case <-o.hold:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	f.mu.Lock()
+	for i := range f.instances {
+		if f.instances[i].Status != selectelapi.StatusBuild {
+			continue
+		}
+		// fault сервера сохранён при создании, но до ERROR Nova его не отдаёт
+		f.instances[i].Fault = f.faults[f.instances[i].ID]
+		f.instances[i].Status = selectelapi.StatusActive
+		if f.instances[i].Fault != "" {
+			f.instances[i].Status = selectelapi.StatusError
 		}
 	}
-	if o.err != nil {
-		return nil, o.err
-	}
+	f.mu.Unlock()
 
-	instance := o.instance
-	instance.Status = selectelapi.StatusActive
-	return &instance, nil
+	updateGroup(t, g)
+}
+
+// updateGroup — Update, который обязан пройти; возвращает состояния серверов.
+func updateGroup(t *testing.T, g *InstanceGroup) map[string]provider.State {
+	t.Helper()
+
+	got := map[string]provider.State{}
+	if err := g.Update(context.Background(), func(id string, state provider.State) { got[id] = state }); err != nil {
+		t.Fatalf("Update() = %v", err)
+	}
+	return got
 }
 
 func (f *fakeCloud) ListInstances(_ context.Context, _ string) ([]selectelapi.Instance, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.instances, f.listErr
+	return slices.Clone(f.instances), f.listErr
 }
 
 func (f *fakeCloud) GetInstance(_ context.Context, id string) (*selectelapi.Instance, error) {
@@ -86,17 +98,17 @@ func (f *fakeCloud) GetInstance(_ context.Context, id string) (*selectelapi.Inst
 			return &instance, nil
 		}
 	}
-	return nil, fmt.Errorf("%w: server %s", selectelapi.ErrNotFound, id)
+	return nil, fmt.Errorf("server %s not found", id)
 }
 
-func (f *fakeCloud) CreateInstance(_ context.Context, req selectelapi.CreateInstanceRequest) (selectelapi.CreateOperation, error) {
+func (f *fakeCloud) CreateInstance(_ context.Context, req selectelapi.CreateInstanceRequest) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.created = append(f.created, req)
 	if f.create != nil {
 		if err := f.create(req); err != nil {
-			return nil, err
+			return "", err
 		}
 	}
 
@@ -109,14 +121,18 @@ func (f *fakeCloud) CreateInstance(_ context.Context, req selectelapi.CreateInst
 	}
 	f.instances = append(f.instances, instance)
 
-	op := &fakeOperation{instance: instance, hold: f.hold}
-	if f.opErr != nil {
-		op.err = f.opErr(req)
+	if f.fault != nil {
+		if f.faults == nil {
+			f.faults = map[string]string{}
+		}
+		f.faults[instance.ID] = f.fault(req)
 	}
-	return op, nil
+	return instance.ID, nil
 }
 
 func (f *fakeCloud) DeleteInstance(_ context.Context, id, _ string) error {
+	time.Sleep(f.deleteTakes)
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -141,7 +157,7 @@ func (f *fakeCloud) LatestImageByName(_ context.Context, name, zone string) (str
 
 	id, ok := f.images[name]
 	if !ok || f.imageMissingIn[zone] {
-		return "", fmt.Errorf("%w: image %s", selectelapi.ErrNotFound, name)
+		return "", fmt.Errorf("image %s not found", name)
 	}
 	return id, nil
 }
@@ -149,7 +165,7 @@ func (f *fakeCloud) LatestImageByName(_ context.Context, name, zone string) (str
 func (f *fakeCloud) FlavorID(_ context.Context, name string) (string, error) {
 	id, ok := f.flavors[name]
 	if !ok {
-		return "", fmt.Errorf("%w: flavor %s", selectelapi.ErrNotFound, name)
+		return "", fmt.Errorf("flavor %s not found", name)
 	}
 	return id, nil
 }
@@ -162,7 +178,7 @@ func (f *fakeCloud) CustomFlavor(_ context.Context, vcpus, ramMB int) (string, e
 
 func (f *fakeCloud) ExternalNetworkID(context.Context) (string, error) {
 	if f.external == "" {
-		return "", fmt.Errorf("%w: no external network", selectelapi.ErrNotFound)
+		return "", errors.New("no external network")
 	}
 	return f.external, nil
 }
@@ -233,8 +249,18 @@ func initGroup(t *testing.T, g *InstanceGroup, fake *fakeCloud, settings provide
 	if _, err := g.Init(context.Background(), hclog.NewNullLogger(), settings); err != nil {
 		t.Fatalf("Init() = %v", err)
 	}
-	// гасит фоновые горутины watch, чтобы они не переживали тест
-	t.Cleanup(func() { _ = g.Shutdown(context.Background()) })
+}
+
+// initGroupWithLogs — initGroup, отдающий лог плагина.
+func initGroupWithLogs(t *testing.T, g *InstanceGroup, fake *fakeCloud) *bytes.Buffer {
+	t.Helper()
+
+	stubCloud(t, fake)
+	var logs bytes.Buffer
+	if _, err := g.Init(context.Background(), hclog.New(&hclog.LoggerOptions{Output: &logs}), provider.Settings{}); err != nil {
+		t.Fatalf("Init() = %v", err)
+	}
+	return &logs
 }
 
 func TestInitProviderInfo(t *testing.T) {
@@ -378,11 +404,7 @@ func TestUpdateDeletesBrokenInstances(t *testing.T) {
 
 	update := func() map[string]provider.State {
 		t.Helper()
-		got := map[string]provider.State{}
-		if err := g.Update(context.Background(), func(id string, state provider.State) { got[id] = state }); err != nil {
-			t.Fatalf("Update() = %v", err)
-		}
-		return got
+		return updateGroup(t, g)
 	}
 
 	got := update()
@@ -445,7 +467,7 @@ func TestUpdateCleansUpOrphans(t *testing.T) {
 	}
 }
 
-// Сбой уборки виден раннеру, но состояния серверов он уже получил.
+// Сбой уборки только логируется: на ошибку Update раннер не создаёт серверы.
 func TestUpdateOrphanCleanupError(t *testing.T) {
 	fake := newFake()
 	fake.orphansErr = errors.New("neutron unavailable")
@@ -454,15 +476,13 @@ func TestUpdateOrphanCleanupError(t *testing.T) {
 	}
 
 	g := validGroup()
-	initGroup(t, g, fake, provider.Settings{})
+	logs := initGroupWithLogs(t, g, fake)
 
-	var got []string
-	err := g.Update(context.Background(), func(id string, _ provider.State) { got = append(got, id) })
-	if err == nil || !strings.Contains(err.Error(), "neutron unavailable") {
-		t.Fatalf("Update() = %v, want the cleanup error", err)
+	if got := updateGroup(t, g); got["a"] != provider.StateRunning {
+		t.Fatalf("Update() reported %v", got)
 	}
-	if len(got) != 1 {
-		t.Fatalf("Update() reported %v before failing", got)
+	if !strings.Contains(logs.String(), "neutron unavailable") {
+		t.Fatalf("cleanup error is not logged: %s", logs)
 	}
 }
 
@@ -574,8 +594,8 @@ func TestInitNoExternalNetwork(t *testing.T) {
 	stubCloud(t, newFake())
 
 	_, err := g.Init(context.Background(), hclog.NewNullLogger(), provider.Settings{})
-	if !errors.Is(err, selectelapi.ErrNotFound) {
-		t.Fatalf("Init() = %v, want not found", err)
+	if err == nil || !strings.Contains(err.Error(), "no external network") {
+		t.Fatalf("Init() = %v, want no external network", err)
 	}
 }
 
@@ -607,8 +627,8 @@ func TestInitUnknownFlavor(t *testing.T) {
 	stubCloud(t, newFake())
 
 	_, err := g.Init(context.Background(), hclog.NewNullLogger(), provider.Settings{})
-	if !errors.Is(err, selectelapi.ErrNotFound) {
-		t.Fatalf("Init() = %v, want not found", err)
+	if err == nil || !strings.Contains(err.Error(), "SL1.no-such not found") {
+		t.Fatalf("Init() = %v, want SL1.no-such not found", err)
 	}
 }
 
@@ -646,7 +666,7 @@ func TestIncreasePlacementFallback(t *testing.T) {
 	fake := newFake()
 	fake.create = func(req selectelapi.CreateInstanceRequest) error {
 		if req.AvailabilityZone == "ru-9a" {
-			return fmt.Errorf("%w: quota exceeded", selectelapi.ErrResourceExhausted)
+			return errors.New("quota exceeded")
 		}
 		return nil
 	}
@@ -701,7 +721,7 @@ func TestIncreaseFallbackOnUnavailableZone(t *testing.T) {
 	fake := newFake()
 	fake.create = func(req selectelapi.CreateInstanceRequest) error {
 		if req.AvailabilityZone == "ru-9a" {
-			return fmt.Errorf("%w: 503 Service Unavailable", selectelapi.ErrUnavailable)
+			return errors.New("503 Service Unavailable")
 		}
 		return nil
 	}
@@ -723,20 +743,24 @@ func TestIncreasePartialSuccess(t *testing.T) {
 	fake.create = func(selectelapi.CreateInstanceRequest) error {
 		calls++
 		if calls%2 == 0 {
-			return fmt.Errorf("%w: quota", selectelapi.ErrResourceExhausted)
+			return errors.New("out of quota")
 		}
 		return nil
 	}
 
 	g := validGroup()
-	initGroup(t, g, fake, provider.Settings{})
+	logs := initGroupWithLogs(t, g, fake)
 
 	succeeded, err := g.Increase(context.Background(), 8)
 	if succeeded != 4 {
 		t.Fatalf("Increase() succeeded = %d, want 4", succeeded)
 	}
-	if !errors.Is(err, selectelapi.ErrResourceExhausted) {
-		t.Fatalf("Increase() error = %v", err)
+	// ошибка при частичном успехе лишила бы раннер и числа созданных
+	if err != nil {
+		t.Fatalf("Increase() error = %v, want nil", err)
+	}
+	if !strings.Contains(logs.String(), "out of quota") {
+		t.Fatalf("partial failure is not logged: %s", logs)
 	}
 }
 
@@ -748,7 +772,7 @@ func TestIncreaseImageNotFound(t *testing.T) {
 	initGroup(t, g, fake, provider.Settings{})
 
 	succeeded, err := g.Increase(context.Background(), 1)
-	if succeeded != 0 || !errors.Is(err, selectelapi.ErrNotFound) {
+	if succeeded != 0 || err == nil || !strings.Contains(err.Error(), "No Such Image") {
 		t.Fatalf("Increase() = %d, %v", succeeded, err)
 	}
 	if len(fake.created) != 0 {
@@ -758,20 +782,46 @@ func TestIncreaseImageNotFound(t *testing.T) {
 
 func TestDecrease(t *testing.T) {
 	fake := newFake()
-	fake.deleteErr = map[string]error{
-		"gone":   fmt.Errorf("%w: server gone", selectelapi.ErrNotFound),
-		"broken": errors.New("internal error"),
-	}
+	fake.deleteErr = map[string]error{"broken": errors.New("internal error")}
 	g := validGroup()
-	initGroup(t, g, fake, provider.Settings{})
+	logs := initGroupWithLogs(t, g, fake)
 
-	deleted, err := g.Decrease(context.Background(), []string{"ok", "gone", "broken"})
-	if err == nil || !strings.Contains(err.Error(), "broken") {
-		t.Fatalf("Decrease() error = %v", err)
+	// порядок ответа — как в запросе, хотя удаление параллельное
+	deleted, err := g.Decrease(context.Background(), []string{"a", "broken", "b", "c"})
+	if err != nil || !slices.Equal(deleted, []string{"a", "b", "c"}) {
+		t.Fatalf("Decrease() = %v, %v, want [a b c]", deleted, err)
 	}
-	if len(deleted) != 2 || deleted[0] != "ok" || deleted[1] != "gone" {
-		t.Fatalf("Decrease() deleted = %v", deleted)
+	if !strings.Contains(logs.String(), "could not delete instance broken: internal error") {
+		t.Fatalf("partial failure is not logged: %s", logs)
 	}
+
+	deleted, err = g.Decrease(context.Background(), []string{"broken"})
+	if len(deleted) != 0 || err == nil || !strings.Contains(err.Error(), "broken") {
+		t.Fatalf("Decrease() = %v, %v, want an error", deleted, err)
+	}
+}
+
+// Удаления идут параллельно, но не больше cloudConcurrency разом.
+func TestDecreaseIsParallel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fake := newFake()
+		fake.deleteTakes = time.Second
+		g := validGroup()
+		initGroup(t, g, fake, provider.Settings{})
+
+		ids := make([]string, 10)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("id-%d", i)
+		}
+
+		start := time.Now()
+		if deleted, err := g.Decrease(context.Background(), ids); err != nil || !slices.Equal(deleted, ids) {
+			t.Fatalf("Decrease() = %v, %v", deleted, err)
+		}
+		if took := time.Since(start); took != 2*time.Second {
+			t.Fatalf("Decrease() took %s, want two rounds of 5 deletions", took)
+		}
+	})
 }
 
 func TestConnectInfo(t *testing.T) {
@@ -793,7 +843,7 @@ func TestConnectInfo(t *testing.T) {
 		t.Fatalf("ConnectInfo() credentials: username=%q has_key=%v", info.Username, len(info.Key) > 0)
 	}
 
-	if _, err := g.ConnectInfo(context.Background(), "missing"); !errors.Is(err, selectelapi.ErrNotFound) {
+	if _, err := g.ConnectInfo(context.Background(), "missing"); err == nil {
 		t.Fatalf("ConnectInfo(missing) = %v", err)
 	}
 }
@@ -972,44 +1022,101 @@ func TestRandomSuffix(t *testing.T) {
 }
 
 // Цикл раннера однопоточный: пока Increase не вернулся, не идут ни Update, ни
-// удаление. Поэтому он обязан вернуться, не дожидаясь ACTIVE.
+// удаление. Поэтому он возвращается, не дожидаясь ACTIVE, а исход разбирает
+// Update.
 func TestIncreaseDoesNotWaitForServers(t *testing.T) {
 	fake := newFake()
-	fake.hold = make(chan struct{})
 	g := validGroup()
 	initGroup(t, g, fake, provider.Settings{})
 
-	type result struct {
-		succeeded int
-		err       error
-	}
-	done := make(chan result, 1)
-	go func() {
-		succeeded, err := g.Increase(context.Background(), 3)
-		done <- result{succeeded, err}
-	}()
-
-	select {
-	case r := <-done:
-		if r.err != nil || r.succeeded != 3 {
-			t.Fatalf("Increase() = %d, %v", r.succeeded, r.err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Increase() is blocked on servers still in BUILD")
+	if succeeded, err := g.Increase(context.Background(), 3); err != nil || succeeded != 3 {
+		t.Fatalf("Increase() = %d, %v", succeeded, err)
 	}
 
 	// принятые серверы уже видны раннеру как creating
-	creating := 0
-	if err := g.Update(context.Background(), func(_ string, state provider.State) {
-		if state == provider.StateCreating {
-			creating++
+	for id, state := range updateGroup(t, g) {
+		if state != provider.StateCreating {
+			t.Fatalf("state[%s] = %s, want creating", id, state)
 		}
-	}); err != nil || creating != 3 {
-		t.Fatalf("Update() reported %d creating instances, err %v, want 3", creating, err)
+	}
+	if len(g.pending) != 3 {
+		t.Fatalf("pending = %v, want 3 servers still in BUILD", g.pending)
 	}
 
-	close(fake.hold)
-	g.watchers.Wait()
+	fake.finish(t, g)
+	if len(g.pending) != 0 || g.failures != 0 {
+		t.Fatalf("pending = %v, failures = %d after all servers came up", g.pending, g.failures)
+	}
+}
+
+// Сервер, принятый и упавший в ERROR: причина видна в логе и в ответе раннеру,
+// отказ учтён один раз, сколько бы Update его ни видел.
+func TestUpdateSettlesFailedServerOnce(t *testing.T) {
+	fake := newFake()
+	fake.fault = func(selectelapi.CreateInstanceRequest) string { return "No valid host was found" }
+
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	g := validGroup()
+	g.now = func() time.Time { return now }
+	logs := initGroupWithLogs(t, g, fake)
+
+	if succeeded, err := g.Increase(context.Background(), 1); err != nil || succeeded != 1 {
+		t.Fatalf("Increase() = %d, %v", succeeded, err)
+	}
+	fake.finish(t, g)
+
+	_, err := g.Increase(context.Background(), 1)
+	for _, want := range []string{"ru-9a", "SL1.2-4096", "No valid host was found"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("Increase() during backoff = %v, want it to mention %q", err, want)
+		}
+	}
+	if !strings.Contains(logs.String(), `status=ERROR fault="No valid host was found"`) {
+		t.Fatalf("fault of the deleted server is not logged: %s", logs)
+	}
+
+	// пауза прошла, Nova сервер ещё не убрала — это не новый отказ
+	now = now.Add(backoffMin)
+	updateGroup(t, g)
+	if g.failures != 1 {
+		t.Fatalf("failures = %d, want 1", g.failures)
+	}
+}
+
+// Поднявшийся сервер, сломавшийся потом (вытеснен, выключен), — не отказ
+// создания: ни паузы, ни штрафа размещению.
+func TestLaterBreakageIsNotCreationFailure(t *testing.T) {
+	fake := newFake()
+	g := validGroup()
+	initGroup(t, g, fake, provider.Settings{})
+
+	if succeeded, err := g.Increase(context.Background(), 1); err != nil || succeeded != 1 {
+		t.Fatalf("Increase() = %d, %v", succeeded, err)
+	}
+	fake.finish(t, g)
+	fake.instances[0].Status = selectelapi.StatusExpired
+	updateGroup(t, g)
+
+	if g.failures != 0 || len(g.exhaustedUntil) != 0 {
+		t.Fatalf("failures = %d, exhausted = %v, want none", g.failures, g.exhaustedUntil)
+	}
+}
+
+// Сервер исчез из проекта, не поднявшись, — учёт по нему забыт.
+func TestPendingForgottenWhenServerDisappears(t *testing.T) {
+	fake := newFake()
+	g := validGroup()
+	initGroup(t, g, fake, provider.Settings{})
+
+	if succeeded, err := g.Increase(context.Background(), 1); err != nil || succeeded != 1 {
+		t.Fatalf("Increase() = %d, %v", succeeded, err)
+	}
+	fake.instances = nil
+	updateGroup(t, g)
+
+	if len(g.pending) != 0 || g.failures != 0 {
+		t.Fatalf("pending = %v, failures = %d, want none", g.pending, g.failures)
+	}
 }
 
 // Нехватка ресурсов зоны приходит уже после того, как запрос принят (сервер
@@ -1019,11 +1126,11 @@ func TestIncreaseDoesNotWaitForServers(t *testing.T) {
 func TestAsyncExhaustionMovesPlacementToTheEnd(t *testing.T) {
 	exhausted := true
 	fake := newFake()
-	fake.opErr = func(req selectelapi.CreateInstanceRequest) error {
+	fake.fault = func(req selectelapi.CreateInstanceRequest) string {
 		if exhausted && req.AvailabilityZone == "ru-9a" {
-			return fmt.Errorf("%w: No valid host was found", selectelapi.ErrResourceExhausted)
+			return "No valid host was found"
 		}
-		return nil
+		return ""
 	}
 
 	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
@@ -1037,7 +1144,7 @@ func TestAsyncExhaustionMovesPlacementToTheEnd(t *testing.T) {
 		if err != nil || succeeded != 1 {
 			t.Fatalf("Increase() = %d, %v", succeeded, err)
 		}
-		g.watchers.Wait()
+		fake.finish(t, g)
 		skipBackoff(g)
 		return fake.created[len(fake.created)-1].AvailabilityZone
 	}
@@ -1064,8 +1171,8 @@ func TestAsyncExhaustionMovesPlacementToTheEnd(t *testing.T) {
 // Любой отказ сервера отправляет размещение в конец очереди.
 func TestAsyncAnyErrorMovesPlacementToTheEnd(t *testing.T) {
 	fake := newFake()
-	fake.opErr = func(selectelapi.CreateInstanceRequest) error {
-		return errors.New("server went to ERROR: image is broken")
+	fake.fault = func(selectelapi.CreateInstanceRequest) string {
+		return "image is broken"
 	}
 	g := placementsGroup()
 	initGroup(t, g, fake, provider.Settings{})
@@ -1074,7 +1181,7 @@ func TestAsyncAnyErrorMovesPlacementToTheEnd(t *testing.T) {
 		if succeeded, err := g.Increase(context.Background(), 1); err != nil || succeeded != 1 {
 			t.Fatalf("Increase() = %d, %v", succeeded, err)
 		}
-		g.watchers.Wait()
+		fake.finish(t, g)
 		skipBackoff(g)
 	}
 
@@ -1122,7 +1229,7 @@ func TestRoundRobinSkipsFailedZone(t *testing.T) {
 	fake := newFake()
 	fake.create = func(req selectelapi.CreateInstanceRequest) error {
 		if req.AvailabilityZone == "ru-9b" {
-			return fmt.Errorf("%w: 503 Service Unavailable", selectelapi.ErrUnavailable)
+			return errors.New("503 Service Unavailable")
 		}
 		return nil
 	}
@@ -1184,8 +1291,8 @@ func TestImageNameResolvedPerZone(t *testing.T) {
 // пробуем все в порядке из конфига, а не отказываем раннеру без попытки.
 func TestAllPlacementsExhaustedAreStillTried(t *testing.T) {
 	fake := newFake()
-	fake.opErr = func(selectelapi.CreateInstanceRequest) error {
-		return fmt.Errorf("%w: No valid host was found", selectelapi.ErrResourceExhausted)
+	fake.fault = func(selectelapi.CreateInstanceRequest) string {
+		return "No valid host was found"
 	}
 	g := placementsGroup()
 	initGroup(t, g, fake, provider.Settings{})
@@ -1195,7 +1302,7 @@ func TestAllPlacementsExhaustedAreStillTried(t *testing.T) {
 		if succeeded, err := g.Increase(context.Background(), 1); err != nil || succeeded != 1 {
 			t.Fatalf("Increase() = %d, %v", succeeded, err)
 		}
-		g.watchers.Wait()
+		fake.finish(t, g)
 		skipBackoff(g)
 		zones = append(zones, fake.created[len(fake.created)-1].AvailabilityZone)
 	}
@@ -1203,35 +1310,6 @@ func TestAllPlacementsExhaustedAreStillTried(t *testing.T) {
 	want := []string{"ru-9a", "ru-9b", "ru-9a"}
 	if strings.Join(zones, ",") != strings.Join(want, ",") {
 		t.Fatalf("zones tried = %v, want %v", zones, want)
-	}
-}
-
-// Остановка плагина не должна висеть на серверах, которые ещё создаются.
-func TestShutdownDoesNotWaitForServers(t *testing.T) {
-	fake := newFake()
-	fake.hold = make(chan struct{})
-	g := validGroup()
-	initGroup(t, g, fake, provider.Settings{})
-
-	if succeeded, err := g.Increase(context.Background(), 2); err != nil || succeeded != 2 {
-		t.Fatalf("Increase() = %d, %v", succeeded, err)
-	}
-
-	done := make(chan error, 1)
-	go func() { done <- g.Shutdown(context.Background()) }()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Shutdown() = %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Shutdown() is blocked on servers still in BUILD")
-	}
-
-	// отменённое ожидание — не отказ зоны
-	if got := g.orderedPlacements(); len(got) != 1 || len(g.exhaustedUntil) != 0 {
-		t.Fatalf("placements after shutdown = %v, exhausted = %v", got, g.exhaustedUntil)
 	}
 }
 
@@ -1249,7 +1327,7 @@ func skipBackoff(g *InstanceGroup) {
 func TestBackoffAfterAllPlacementsFail(t *testing.T) {
 	fake := newFake()
 	fake.create = func(selectelapi.CreateInstanceRequest) error {
-		return fmt.Errorf("%w: quota exceeded", selectelapi.ErrResourceExhausted)
+		return errors.New("quota exceeded")
 	}
 
 	now := time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)
@@ -1264,7 +1342,7 @@ func TestBackoffAfterAllPlacementsFail(t *testing.T) {
 
 	now = now.Add(backoffMin - time.Second)
 	succeeded, err := g.Increase(context.Background(), 5)
-	if succeeded != 0 || !errors.Is(err, selectelapi.ErrResourceExhausted) {
+	if succeeded != 0 || err == nil || !strings.Contains(err.Error(), "quota exceeded") {
 		t.Fatalf("Increase() during backoff = %d, %v, want the last error", succeeded, err)
 	}
 	if len(fake.created) != attempts {
@@ -1312,9 +1390,8 @@ func TestBackoffGrowsAndIsCapped(t *testing.T) {
 // Пачка серверов, разом упавших в ERROR, — один отказ, а не N.
 func TestBackoffCountsAsyncBatchOnce(t *testing.T) {
 	fake := newFake()
-	fake.hold = make(chan struct{})
-	fake.opErr = func(selectelapi.CreateInstanceRequest) error {
-		return fmt.Errorf("%w: No valid host was found", selectelapi.ErrResourceExhausted)
+	fake.fault = func(selectelapi.CreateInstanceRequest) string {
+		return "No valid host was found"
 	}
 
 	now := time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)
@@ -1325,8 +1402,7 @@ func TestBackoffCountsAsyncBatchOnce(t *testing.T) {
 	if succeeded, err := g.Increase(context.Background(), 5); err != nil || succeeded != 5 {
 		t.Fatalf("Increase() = %d, %v", succeeded, err)
 	}
-	close(fake.hold)
-	g.watchers.Wait()
+	fake.finish(t, g)
 
 	if g.failures != 1 || !g.retryAt.Equal(now.Add(backoffMin)) {
 		t.Fatalf("failures = %d, retry in %s, want 1 and %s", g.failures, g.retryAt.Sub(now), backoffMin)
@@ -1336,6 +1412,26 @@ func TestBackoffCountsAsyncBatchOnce(t *testing.T) {
 	}
 }
 
+// Удаление упавших длится дольше паузы — пачка всё равно один отказ.
+func TestBackoffCountsBatchOnceWithSlowDeletes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fake := newFake()
+		fake.deleteTakes = 2 * backoffMin
+		fake.fault = func(selectelapi.CreateInstanceRequest) string { return "No valid host was found" }
+		g := validGroup()
+		initGroup(t, g, fake, provider.Settings{})
+
+		if succeeded, err := g.Increase(context.Background(), 3); err != nil || succeeded != 3 {
+			t.Fatalf("Increase() = %d, %v", succeeded, err)
+		}
+		fake.finish(t, g)
+
+		if g.failures != 1 {
+			t.Fatalf("failures = %d, want 1", g.failures)
+		}
+	})
+}
+
 // Пока пробный сервер создаётся, новых не просим; поднялся — снова полная
 // скорость.
 func TestBackoffProbeAndReset(t *testing.T) {
@@ -1343,7 +1439,7 @@ func TestBackoffProbeAndReset(t *testing.T) {
 	fake := newFake()
 	fake.create = func(selectelapi.CreateInstanceRequest) error {
 		if fail {
-			return fmt.Errorf("%w: quota exceeded", selectelapi.ErrResourceExhausted)
+			return errors.New("quota exceeded")
 		}
 		return nil
 	}
@@ -1358,7 +1454,6 @@ func TestBackoffProbeAndReset(t *testing.T) {
 	}
 
 	fail = false
-	fake.hold = make(chan struct{})
 	now = now.Add(backoffMin)
 	if succeeded, err := g.Increase(context.Background(), 3); err != nil || succeeded != 1 {
 		t.Fatalf("probe Increase() = %d, %v, want 1", succeeded, err)
@@ -1367,8 +1462,7 @@ func TestBackoffProbeAndReset(t *testing.T) {
 		t.Fatalf("Increase() while probing = %d, %v, want 0 and no error", succeeded, err)
 	}
 
-	close(fake.hold)
-	g.watchers.Wait()
+	fake.finish(t, g)
 
 	before := len(fake.created)
 	if succeeded, err := g.Increase(context.Background(), 3); err != nil || succeeded != 3 {
@@ -1383,8 +1477,6 @@ func TestBackoffProbeAndReset(t *testing.T) {
 func TestBackoffProbeTimeout(t *testing.T) {
 	fail := true
 	fake := newFake()
-	fake.hold = make(chan struct{})
-	defer close(fake.hold)
 	fake.create = func(selectelapi.CreateInstanceRequest) error {
 		if fail {
 			return errors.New("forbidden")
@@ -1421,7 +1513,7 @@ func TestBackoffNotOnPartialSuccessOrCancel(t *testing.T) {
 	fake.create = func(selectelapi.CreateInstanceRequest) error {
 		calls++
 		if calls%2 == 0 {
-			return fmt.Errorf("%w: quota", selectelapi.ErrResourceExhausted)
+			return errors.New("quota")
 		}
 		return nil
 	}
@@ -1431,7 +1523,7 @@ func TestBackoffNotOnPartialSuccessOrCancel(t *testing.T) {
 	if succeeded, _ := g.Increase(context.Background(), 4); succeeded != 2 {
 		t.Fatalf("Increase() = %d, want 2", succeeded)
 	}
-	g.watchers.Wait()
+	fake.finish(t, g)
 	if g.failures != 0 {
 		t.Fatalf("failures after partial success = %d, want 0", g.failures)
 	}

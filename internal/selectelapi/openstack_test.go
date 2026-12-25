@@ -4,8 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,8 +15,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/gophercloud/gophercloud/v2"
 )
 
 const (
@@ -160,7 +159,6 @@ func (f *fakeOpenStack) client(t *testing.T) *openStack {
 	if err != nil {
 		t.Fatalf("newOpenStack() = %v", err)
 	}
-	c.pollInterval = time.Millisecond
 	return c
 }
 
@@ -218,6 +216,11 @@ func TestAuthRequest(t *testing.T) {
 	}
 	if got := dig(f.authBody, "auth", "scope", "project", "id"); got != "project-1" {
 		t.Fatalf("auth scope project = %v", got)
+	}
+
+	// таймаут один на все сервисы: клиент у них общий, в том числе для логина
+	if got := c.compute.HTTPClient.Timeout; got != requestTimeout {
+		t.Fatalf("http timeout = %s, want %s", got, requestTimeout)
 	}
 
 	// запрос ушёл на endpoint своего пула и с микроверсией
@@ -291,6 +294,21 @@ func TestListInstancesPaginates(t *testing.T) {
 	}
 }
 
+// Причину ERROR Nova отдаёт прямо в списке, отдельный запрос не нужен.
+func TestListInstancesFault(t *testing.T) {
+	f := newFakeOpenStack(t)
+	f.handle("GET /compute/v2.1/servers/detail", respond(200, map[string]any{"servers": []any{
+		server("a", StatusError, map[string]any{"fault": map[string]any{
+			"code": 500, "created": "2026-12-25T12:00:00Z", "message": "No valid host was found. ",
+		}}),
+	}}))
+
+	list, err := f.client(t).ListInstances(context.Background(), "runner-")
+	if err != nil || len(list) != 1 || list[0].Fault != "No valid host was found. " {
+		t.Fatalf("ListInstances() = %+v, %v, want the fault", list, err)
+	}
+}
+
 func TestListInstancesError(t *testing.T) {
 	f := newFakeOpenStack(t)
 	f.handle("GET /compute/v2.1/servers/detail", respond(500, map[string]any{"computeFault": map[string]any{"message": "boom"}}))
@@ -350,8 +368,8 @@ func TestGetInstanceNotFound(t *testing.T) {
 	f := newFakeOpenStack(t)
 	f.handle("GET /compute/v2.1/servers/gone", respond(404, map[string]any{"itemNotFound": map[string]any{"message": "not found"}}))
 
-	if _, err := f.client(t).GetInstance(context.Background(), "gone"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("GetInstance() = %v, want ErrNotFound", err)
+	if _, err := f.client(t).GetInstance(context.Background(), "gone"); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("GetInstance() = %v, want a 404", err)
 	}
 }
 
@@ -385,12 +403,9 @@ func TestCreateInstance(t *testing.T) {
 	f := newFakeOpenStack(t)
 	handleCreate(f)
 
-	op, err := f.client(t).CreateInstance(context.Background(), createRequest())
-	if err != nil {
-		t.Fatalf("CreateInstance() = %v", err)
-	}
-	if op.InstanceID() != "srv-1" {
-		t.Fatalf("InstanceID() = %q", op.InstanceID())
+	id, err := f.client(t).CreateInstance(context.Background(), createRequest())
+	if err != nil || id != "srv-1" {
+		t.Fatalf("CreateInstance() = %q, %v", id, err)
 	}
 
 	port := f.requestsTo("POST", "/network/v2.0/ports")[0].Body["port"]
@@ -495,8 +510,8 @@ func TestCreateInstanceServerRejectedCleansUp(t *testing.T) {
 	f.handle("DELETE /network/v2.0/ports/port-1", noContent)
 
 	_, err := f.client(t).CreateInstance(context.Background(), createRequest())
-	if !errors.Is(err, ErrResourceExhausted) {
-		t.Fatalf("CreateInstance() = %v, want ErrResourceExhausted", err)
+	if err == nil || !strings.Contains(err.Error(), "Quota exceeded for cores") {
+		t.Fatalf("CreateInstance() = %v, want the quota message", err)
 	}
 	if len(f.requestsTo("DELETE", "/network/v2.0/floatingips/fip-1")) != 1 || len(f.requestsTo("DELETE", "/network/v2.0/ports/port-1")) != 1 {
 		t.Fatal("port or floating ip left behind after the server was rejected")
@@ -513,7 +528,7 @@ func TestCreateInstanceFloatingIPFailsCleansUpPort(t *testing.T) {
 	f.handle("DELETE /network/v2.0/ports/port-1", noContent)
 
 	_, err := f.client(t).CreateInstance(context.Background(), createRequest())
-	if !errors.Is(err, ErrResourceExhausted) || !strings.Contains(err.Error(), "floating ip") {
+	if err == nil || !strings.Contains(err.Error(), "OverQuota") || !strings.Contains(err.Error(), "could not create floating ip") {
 		t.Fatalf("CreateInstance() = %v, want a floating ip quota error", err)
 	}
 	if len(f.requestsTo("DELETE", "/network/v2.0/ports/port-1")) != 1 {
@@ -538,130 +553,149 @@ func TestCreateInstanceCleanupErrorIsReported(t *testing.T) {
 	}
 }
 
-func TestCreateOperationWait(t *testing.T) {
-	statuses := []map[string]any{
-		server("srv-1", StatusBuild, nil),
-		server("srv-1", StatusBuild, nil),
-		server("srv-1", StatusActive, nil),
-	}
+// Раннер отменил запрос, пока создавался сервер или адрес: уборка всё равно
+// проходит, хотя контекст уже мёртв.
+func TestCreateInstanceCancelledCleansUp(t *testing.T) {
+	for _, path := range []string{"/compute/v2.1/servers", "/network/v2.0/floatingips"} {
+		t.Run(path, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
-	f := newFakeOpenStack(t)
-	handleCreate(f)
-	var calls int
-	f.handle("GET /compute/v2.1/servers/srv-1", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, 200, map[string]any{"server": statuses[min(calls, len(statuses)-1)]})
-		calls++
-	})
-
-	op, err := f.client(t).CreateInstance(context.Background(), createRequest())
-	if err != nil {
-		t.Fatalf("CreateInstance() = %v", err)
-	}
-	instance, err := op.Wait(context.Background())
-	if err != nil || instance.Status != StatusActive || calls != 3 {
-		t.Fatalf("Wait() = %+v, %v after %d polls", instance, err, calls)
-	}
-}
-
-func TestCreateOperationWaitErrors(t *testing.T) {
-	tests := []struct {
-		name          string
-		server        map[string]any
-		wantExhausted bool
-		wantErr       string
-	}{
-		{
-			name: "no valid host",
-			server: server("srv-1", StatusError, map[string]any{"fault": map[string]any{
-				"code": 500, "message": "No valid host was found. There are not enough hosts available.",
-			}}),
-			wantExhausted: true,
-			wantErr:       "No valid host",
-		},
-		{
-			name: "other fault",
-			server: server("srv-1", StatusError, map[string]any{"fault": map[string]any{
-				"code": 500, "message": "Build of instance aborted: Volume did not finish being created",
-			}}),
-			wantErr: "Volume did not finish",
-		},
-		{
-			name:    "unexpected status",
-			server:  server("srv-1", StatusShutoff, nil),
-			wantErr: "SHUTOFF",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
 			f := newFakeOpenStack(t)
-			f.handle("GET /compute/v2.1/servers/srv-1", respond(200, map[string]any{"server": tt.server}))
+			handleCreate(f)
+			f.handle("POST "+path, func(w http.ResponseWriter, _ *http.Request) {
+				cancel()
+				writeJSON(w, 503, map[string]any{})
+			})
+			f.handle("GET /network/v2.0/floatingips", respond(200, map[string]any{"floatingips": []any{}}))
+			f.handle("DELETE /network/v2.0/floatingips/fip-1", noContent)
+			f.handle("DELETE /network/v2.0/ports/port-1", noContent)
 
-			op := &createOperation{c: f.client(t), id: "srv-1"}
-			_, err := op.Wait(context.Background())
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("Wait() = %v, want an error mentioning %q", err, tt.wantErr)
+			if _, err := f.client(t).CreateInstance(ctx, createRequest()); err == nil {
+				t.Fatal("CreateInstance() = nil error")
 			}
-			if errors.Is(err, ErrResourceExhausted) != tt.wantExhausted {
-				t.Fatalf("Wait() = %v, exhausted = %v, want %v", err, errors.Is(err, ErrResourceExhausted), tt.wantExhausted)
+			if len(f.requestsTo("DELETE", "/network/v2.0/ports/port-1")) != 1 {
+				t.Fatal("port left behind after the request was cancelled")
 			}
 		})
 	}
 }
 
-func TestCreateOperationWaitCancelled(t *testing.T) {
-	f := newFakeOpenStack(t)
-	f.handle("GET /compute/v2.1/servers/srv-1", respond(200, map[string]any{"server": server("srv-1", StatusBuild, nil)}))
+// groupResource — порт или адрес группы runner, как его отдаёт Neutron.
+func groupResource(id string, extra map[string]any) map[string]any {
+	p := map[string]any{"id": id, "description": "fleeting-group=runner"}
+	maps.Copy(p, extra)
+	return p
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
+// handleDelete — сервер srv-1 с именем runner-srv-1 и порт port-1 с адресом.
+func handleDelete(f *fakeOpenStack) {
+	f.handle("GET /compute/v2.1/servers/srv-1", respond(200, map[string]any{"server": server("srv-1", StatusActive, nil)}))
+	f.handle("GET /network/v2.0/ports", respond(200, map[string]any{"ports": []any{groupResource("port-1", map[string]any{"device_id": "srv-1"})}}))
+	f.handle("DELETE /compute/v2.1/servers/srv-1", noContent)
+	f.handle("GET /network/v2.0/floatingips", respond(200, map[string]any{"floatingips": []any{map[string]any{"id": "fip-1", "port_id": "port-1"}}}))
+	f.handle("DELETE /network/v2.0/floatingips/fip-1", noContent)
+	f.handle("DELETE /network/v2.0/ports/port-1", noContent)
+}
 
-	op := &createOperation{c: f.client(t), id: "srv-1"}
-	if _, err := op.Wait(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Wait() = %v, want the context error", err)
+func (f *fakeOpenStack) wantRequests(want ...string) {
+	f.t.Helper()
+	for _, r := range want {
+		method, path, _ := strings.Cut(r, " ")
+		if n := len(f.requestsTo(method, path)); n != 1 {
+			f.t.Errorf("%s sent %d times, want 1", r, n)
+		}
 	}
 }
 
 func TestDeleteInstance(t *testing.T) {
 	f := newFakeOpenStack(t)
-	f.handle("GET /network/v2.0/ports", respond(200, map[string]any{"ports": []any{map[string]any{"id": "port-1", "device_id": "srv-1"}}}))
-	f.handle("DELETE /compute/v2.1/servers/srv-1", noContent)
-	f.handle("GET /network/v2.0/floatingips", respond(200, map[string]any{"floatingips": []any{map[string]any{"id": "fip-1", "port_id": "port-1"}}}))
-	f.handle("DELETE /network/v2.0/floatingips/fip-1", noContent)
-	f.handle("DELETE /network/v2.0/ports/port-1", noContent)
+	handleDelete(f)
+	f.handle("GET /network/v2.0/ports", respond(200, map[string]any{"ports": []any{
+		groupResource("port-1", map[string]any{"device_id": "srv-1"}),
+		// порты соседних серверов той же группы; лишний DELETE уронит тест
+		groupResource("other", map[string]any{"device_id": "srv-2", "name": "runner-srv-2"}),
+		groupResource("creating", map[string]any{"device_id": "", "name": "runner-srv-3"}),
+	}}))
 
 	if err := f.client(t).DeleteInstance(context.Background(), "srv-1", "runner"); err != nil {
 		t.Fatalf("DeleteInstance() = %v", err)
 	}
 
-	list := f.requestsTo("GET", "/network/v2.0/ports")[0]
-	if list.Query.Get("device_id") != "srv-1" || list.Query.Get("description") != "fleeting-group=runner" {
-		t.Fatalf("ports query = %v", list.Query)
+	f.wantRequests("GET /network/v2.0/ports", "DELETE /compute/v2.1/servers/srv-1",
+		"DELETE /network/v2.0/floatingips/fip-1", "DELETE /network/v2.0/ports/port-1")
+	if q := f.requestsTo("GET", "/network/v2.0/ports")[0].Query; q.Get("description") != "fleeting-group=runner" {
+		t.Fatalf("ports query = %v", q)
 	}
 	if q := f.requestsTo("GET", "/network/v2.0/floatingips")[0].Query; q.Get("port_id") != "port-1" {
 		t.Fatalf("floating ips query = %v", q)
 	}
-	for _, path := range []string{"/compute/v2.1/servers/srv-1", "/network/v2.0/floatingips/fip-1", "/network/v2.0/ports/port-1"} {
-		if len(f.requestsTo("DELETE", path)) != 1 {
-			t.Errorf("DELETE %s not sent", path)
-		}
-	}
 }
 
-// Сервер уже удалён: порты всё равно убираем, а наружу — ErrNotFound.
-func TestDeleteInstanceAlreadyGone(t *testing.T) {
+// «No valid host»: сервер не достался хосту, device_id у порта пуст — порт
+// находится по имени.
+func TestDeleteInstanceUnboundPort(t *testing.T) {
 	f := newFakeOpenStack(t)
-	f.handle("GET /network/v2.0/ports", respond(200, map[string]any{"ports": []any{map[string]any{"id": "port-1"}}}))
-	f.handle("DELETE /compute/v2.1/servers/srv-1", respond(404, map[string]any{"itemNotFound": map[string]any{"message": "gone"}}))
-	f.handle("GET /network/v2.0/floatingips", respond(200, map[string]any{"floatingips": []any{}}))
-	f.handle("DELETE /network/v2.0/ports/port-1", respond(404, map[string]any{"NeutronError": map[string]any{"message": "gone"}}))
+	handleDelete(f)
+	f.handle("GET /network/v2.0/ports", respond(200, map[string]any{"ports": []any{
+		groupResource("port-1", map[string]any{"device_id": "", "name": "runner-srv-1"}),
+	}}))
 
-	err := f.client(t).DeleteInstance(context.Background(), "srv-1", "runner")
-	if !errors.Is(err, ErrNotFound) {
-		t.Fatalf("DeleteInstance() = %v, want ErrNotFound", err)
+	if err := f.client(t).DeleteInstance(context.Background(), "srv-1", "runner"); err != nil {
+		t.Fatalf("DeleteInstance() = %v", err)
 	}
-	if len(f.requestsTo("DELETE", "/network/v2.0/ports/port-1")) != 1 {
-		t.Fatal("port was not deleted")
+	f.wantRequests("DELETE /compute/v2.1/servers/srv-1", "DELETE /network/v2.0/floatingips/fip-1", "DELETE /network/v2.0/ports/port-1")
+}
+
+// Сервер уже удалён — не ошибка, а оставшийся порт убираем. Порт без имени при
+// неизвестном имени сервера не трогаем.
+func TestDeleteInstanceAlreadyGone(t *testing.T) {
+	gone := respond(404, map[string]any{"itemNotFound": map[string]any{"message": "gone"}})
+
+	f := newFakeOpenStack(t)
+	handleDelete(f)
+	f.handle("GET /compute/v2.1/servers/srv-1", gone)
+	f.handle("DELETE /compute/v2.1/servers/srv-1", gone)
+	f.handle("DELETE /network/v2.0/ports/port-1", gone)
+	f.handle("GET /network/v2.0/ports", respond(200, map[string]any{"ports": []any{
+		groupResource("port-1", map[string]any{"device_id": "srv-1"}),
+		groupResource("nameless", map[string]any{"device_id": "", "name": ""}),
+	}}))
+
+	if err := f.client(t).DeleteInstance(context.Background(), "srv-1", "runner"); err != nil {
+		t.Fatalf("DeleteInstance() = %v, want nil", err)
+	}
+	f.wantRequests("DELETE /network/v2.0/ports/port-1")
+}
+
+// Сбой соседнего запроса, в том числе 404, не мешает удалить сервер и не
+// выдаётся за успех.
+func TestDeleteInstancePartialFailure(t *testing.T) {
+	tests := []struct {
+		request string
+		code    int
+		wantErr string
+	}{
+		{"GET /compute/v2.1/servers/srv-1", 503, "could not get server"},
+		{"GET /network/v2.0/ports", 503, "could not list ports"},
+		{"GET /network/v2.0/ports", 404, "could not list ports"},
+		{"GET /network/v2.0/floatingips", 404, "could not delete port port-1"},
+		{"DELETE /network/v2.0/ports/port-1", 409, "could not delete port port-1"},
+		{"DELETE /compute/v2.1/servers/srv-1", 500, "could not delete server"},
+	}
+
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%s %d", tt.request, tt.code), func(t *testing.T) {
+			f := newFakeOpenStack(t)
+			handleDelete(f)
+			f.handle(tt.request, respond(tt.code, map[string]any{}))
+
+			err := f.client(t).DeleteInstance(context.Background(), "srv-1", "runner")
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("DeleteInstance() = %v, want %q", err, tt.wantErr)
+			}
+			f.wantRequests("DELETE /compute/v2.1/servers/srv-1")
+		})
 	}
 }
 
@@ -672,9 +706,12 @@ func TestCleanupOrphans(t *testing.T) {
 
 	f := newFakeOpenStack(t)
 	f.handle("GET /network/v2.0/ports", respond(200, map[string]any{"ports": []any{
-		map[string]any{"id": "orphan", "device_id": "", "created_at": old},
-		map[string]any{"id": "young", "device_id": "", "created_at": young},
-		map[string]any{"id": "bound", "device_id": "srv-1", "created_at": old},
+		groupResource("orphan", map[string]any{"device_id": "", "created_at": old}),
+		groupResource("young", map[string]any{"device_id": "", "created_at": young}),
+		groupResource("bound", map[string]any{"device_id": "srv-1", "created_at": old}),
+		// сервер не применил фильтр по description: чужое не трогаем
+		map[string]any{"id": "foreign", "device_id": "", "created_at": old},
+		map[string]any{"id": "neighbour", "description": "fleeting-group=runner-2", "device_id": "", "created_at": old},
 	}}))
 	f.handle("GET /network/v2.0/floatingips", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("port_id") == "orphan" {
@@ -682,9 +719,10 @@ func TestCleanupOrphans(t *testing.T) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"floatingips": []any{
-			map[string]any{"id": "fip-free", "port_id": nil, "created_at": old},
-			map[string]any{"id": "fip-young", "port_id": nil, "created_at": young},
-			map[string]any{"id": "fip-bound", "port_id": "bound", "created_at": old},
+			groupResource("fip-free", map[string]any{"port_id": nil, "created_at": old}),
+			groupResource("fip-young", map[string]any{"port_id": nil, "created_at": young}),
+			groupResource("fip-bound", map[string]any{"port_id": "bound", "created_at": old}),
+			map[string]any{"id": "fip-foreign", "port_id": nil, "created_at": old},
 		}})
 	})
 	f.handle("DELETE /network/v2.0/floatingips/fip-on-orphan", noContent)
@@ -733,8 +771,8 @@ func TestLatestImageByNameNotFound(t *testing.T) {
 	f := newFakeOpenStack(t)
 	f.handle("GET /image/v2/images", respond(200, map[string]any{"images": []any{}}))
 
-	if _, err := f.client(t).LatestImageByName(context.Background(), "Nope", "ru-9a"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("LatestImageByName() = %v, want ErrNotFound", err)
+	if _, err := f.client(t).LatestImageByName(context.Background(), "Nope", "ru-9a"); err == nil {
+		t.Fatalf("LatestImageByName() = %v, want an error", err)
 	}
 }
 
@@ -757,8 +795,8 @@ func TestLatestImageByNameFiltersByStore(t *testing.T) {
 			t.Fatalf("LatestImageByName(%s) = %q, %v, want %s", zone, id, err, want)
 		}
 	}
-	if _, err := f.client(t).LatestImageByName(context.Background(), "worker", "ru-9c"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("LatestImageByName(ru-9c) = %v, want ErrNotFound", err)
+	if _, err := f.client(t).LatestImageByName(context.Background(), "worker", "ru-9c"); err == nil {
+		t.Fatalf("LatestImageByName(ru-9c) = %v, want an error", err)
 	}
 }
 
@@ -781,8 +819,8 @@ func TestFlavorID(t *testing.T) {
 			t.Fatalf("FlavorID(%q) = %q, %v", nameOrID, id, err)
 		}
 	}
-	if _, err := c.FlavorID(context.Background(), "SL1.99"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("FlavorID(unknown) = %v, want ErrNotFound", err)
+	if _, err := c.FlavorID(context.Background(), "SL1.99"); err == nil {
+		t.Fatalf("FlavorID(unknown) = %v, want an error", err)
 	}
 }
 
@@ -869,44 +907,6 @@ func TestKeypairs(t *testing.T) {
 	// уже удалённая — не ошибка
 	if err := c.DeleteKeypair(context.Background(), "gone"); err != nil {
 		t.Fatalf("DeleteKeypair(gone) = %v", err)
-	}
-}
-
-func TestMapError(t *testing.T) {
-	codeErr := func(code int, body string) error {
-		return gophercloud.ErrUnexpectedResponseCode{Actual: code, Body: []byte(body)}
-	}
-
-	tests := []struct {
-		name string
-		err  error
-		want error
-	}{
-		{"not found", codeErr(404, `{"itemNotFound": {}}`), ErrNotFound},
-		{"nova quota", codeErr(403, `{"forbidden": {"message": "Quota exceeded for cores"}}`), ErrResourceExhausted},
-		{"neutron quota", codeErr(409, `{"NeutronError": {"type": "OverQuota"}}`), ErrResourceExhausted},
-		{"volume quota", codeErr(413, `{"overLimit": {"message": "VolumeLimitExceeded"}}`), ErrResourceExhausted},
-		{"forbidden", codeErr(403, `{"forbidden": {"message": "Policy doesn't allow"}}`), nil},
-		{"bad request", codeErr(400, `{"badRequest": {}}`), nil},
-		{"internal error", codeErr(500, `{"computeFault": {}}`), ErrUnavailable},
-		{"service unavailable", codeErr(503, ``), ErrUnavailable},
-		{"transport", errors.New("connection refused"), nil},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := mapError(tt.err)
-			// ErrUnexpectedResponseCode несравнима, errors.Is её не находит
-			var codeErr gophercloud.ErrUnexpectedResponseCode
-			if !errors.Is(got, tt.err) && !errors.As(got, &codeErr) {
-				t.Fatalf("mapError() lost the original error: %v", got)
-			}
-			for _, sentinel := range []error{ErrNotFound, ErrResourceExhausted, ErrUnavailable} {
-				if errors.Is(got, sentinel) != errors.Is(sentinel, tt.want) {
-					t.Fatalf("mapError(%v) = %v, want sentinel %v", tt.err, got, tt.want)
-				}
-			}
-		})
 	}
 }
 
