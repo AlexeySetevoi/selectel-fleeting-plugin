@@ -222,6 +222,13 @@ func TestPopulateUserDataLimit(t *testing.T) {
 		t.Fatalf("populate() = %v for user_data at the limit", err)
 	}
 
+	// готовый base64 (например, gzip) уходит в Nova как есть
+	g = validGroup()
+	g.UserData = strings.Repeat("QUJD", 65535/4)
+	if err := g.populate(); err != nil {
+		t.Fatalf("populate() = %v for base64 user_data at the limit", err)
+	}
+
 	tooLong := "secret-token" + strings.Repeat("x", limit)
 	file := filepath.Join(t.TempDir(), "user-data.yml")
 	if err := os.WriteFile(file, []byte(tooLong), 0o600); err != nil {

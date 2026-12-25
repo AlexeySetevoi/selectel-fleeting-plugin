@@ -222,7 +222,7 @@ sha256sum -c SHA256SUMS --ignore-missing
 | `preemptible` | нет | прерываемые серверы, см. ниже |
 | `tags` | нет | теги сервера; `preemptible` зарезервирован |
 | `metadata` | нет | metadata сервера; `fleeting-group` и `managed-by` зарезервированы |
-| `user_data` / `user_data_file` | нет | cloud-init (Linux) или cloudbase-init (Windows); файл читается один раз при старте. Не больше 65535 байт в base64 (около 48 КБ исходного текста), проверяется при старте. **Без секретов:** джобы могут прочитать его через сервис метаданных |
+| `user_data` / `user_data_file` | нет | cloud-init (Linux) или cloudbase-init (Windows); файл читается один раз при старте. Не больше 65535 байт в base64 (около 48 КБ исходного текста), проверяется при старте; готовый base64 уходит как есть. **Без секретов:** джобы могут прочитать его через сервис метаданных |
 
 \* в конфиге или переменной окружения. \*\* либо `availability_zone`, либо `placements`. \*\*\* либо `flavor` (в
 том числе в каждом элементе `placements`), либо `cores` + `memory_gb`. \*\*\*\* ровно одно из двух.
@@ -547,8 +547,7 @@ cloudbase-init.
   Из пробных `deb` собирается APT-репозиторий одноразовым ключом, и пакет ставится через `apt` в чистых
   `ubuntu:26.04`, `ubuntu:24.04`, `debian:13` на `amd64` и `arm64` (`scripts/test-apt-repo.sh`).
 - `.github/workflows/release.yml` — на тег `X.Y.Z`: сначала весь `ci` и `govulncheck`, затем проверка, что коммит тега
-  есть в `main`, и GoReleaser (`.goreleaser.yaml`) собирает
-  бинари `linux/darwin` × `amd64/arm64`, `deb`/`rpm`, SBOM и `SHA256SUMS` и создаёт релиз-черновик; `SHA256SUMS`
+  есть в `main`, и GoReleaser (`.goreleaser.yaml`) собирает бинари `linux/darwin` × `amd64/arm64`, `deb`/`rpm`, SBOM и `SHA256SUMS` и создаёт релиз-черновик; `SHA256SUMS`
   подписывается ключом проекта, выпускаются аттестации, собирается APT-репозиторий (`scripts/build-apt-repo.sh`) и
   выкладывается на Pages, и последним шагом релиз публикуется. Ключ — в секретах `APT_SIGNING_KEY` и
   `APT_SIGNING_PASSPHRASE`.
